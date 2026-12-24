@@ -1592,20 +1592,20 @@ def hover(params: types.HoverParams):
 
     src_line, src_col_start, src_col_end = origin_range
 
+    try:
+        statements = _parse_cmd(text)
+    except Exception:  # noqa: BLE001
+        statements = []
+    stmt = next(
+        (s for s in statements
+         if not s.is_comment and not s.is_blank
+         and s.line_start <= line <= s.line_end),
+        None,
+    )
+
     # --- Invocation-site argument hover ---
     # Check whether the cursor sits on an argument name in the statement.
     if macro_def is not None and macro_def.parameters:
-        try:
-            statements = _parse_cmd(text)
-        except Exception:  # noqa: BLE001
-            statements = []
-
-        stmt = next(
-            (s for s in statements
-             if not s.is_comment and not s.is_blank
-             and s.line_start <= line <= s.line_end),
-            None,
-        )
         if stmt is not None:
             for arg in stmt.arguments:
                 if arg.name_line != line:
@@ -1628,9 +1628,20 @@ def hover(params: types.HoverParams):
                         )
 
     # --- Command-level hover ---
+    hover_start_line, hover_start_col, hover_end_col = src_line, src_col_start, src_col_end
+    # A multi-line command key spans quoted/unquoted continuation lines.  If the
+    # cursor is on a keyword on a later line, return that keyword's range so VS
+    # Code keeps the hover attached to the word under the cursor.
+    if stmt is not None and line != src_line:
+        for token_text, token_line, token_col in stmt.command_key_tokens:
+            if token_line == line and token_col <= character < token_col + len(token_text):
+                hover_start_line = token_line
+                hover_start_col = token_col
+                hover_end_col = token_col + len(token_text)
+                break
     hover_range = types.Range(
-        start=types.Position(line=src_line, character=src_col_start),
-        end=types.Position(line=src_line, character=src_col_end),
+        start=types.Position(line=hover_start_line, character=hover_start_col),
+        end=types.Position(line=hover_start_line, character=hover_end_col),
     )
 
     description = macro_def.description if macro_def is not None else None

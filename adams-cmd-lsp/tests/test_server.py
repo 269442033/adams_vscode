@@ -1734,6 +1734,35 @@ def test_hover_registry_macro_in_quoted_command(monkeypatch):
     assert "The part" in arg_result.contents.value
 
 
+def test_hover_quoted_multiline_keyword_returns_keyword_range(monkeypatch):
+    """Hovering a command keyword on a later quoted line returns that line's range."""
+    from adams_cmd_lsp.macros import MacroRegistry, MacroDefinition
+    reg = MacroRegistry()
+    reg.register(MacroDefinition(
+        command="cdm wear",
+        parameters={},
+        source_file="/wear.mac",
+        line=0,
+        description="Compute wear",
+    ))
+    uri = "file:///test.cmd"
+    text = '"cdm &",  &\n"   wear &",  &\n"   part=p1"\n'
+    monkeypatch.setattr(srv, "server", _make_mock_doc(text, uri))
+    srv._schema = Schema.load()
+    srv._macro_registry = reg
+
+    params = types.HoverParams(
+        text_document=types.TextDocumentIdentifier(uri=uri),
+        position=types.Position(line=1, character=5),
+    )
+    result = srv.hover(params)
+    assert result is not None
+    assert "# cdm wear" in result.contents.value
+    assert result.range.start.line == 1
+    assert result.range.start.character == 4
+    assert result.range.end.character == 8
+
+
 # ---------------------------------------------------------------------------
 # find_references
 # ---------------------------------------------------------------------------

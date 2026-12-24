@@ -1011,6 +1011,12 @@ suite("adams_cmd grammar — quoted command statements", () => {
                 `custom macro line ${idx + 1} should carry meta.quoted-command.adams_cmd`,
             );
         });
+        const cmd = tokenWithText(tokens[0], "my_custom_macro");
+        assert.ok(cmd, "expected a 'my_custom_macro' token");
+        assert.ok(
+            cmd.scopes.includes("command.command.positional"),
+            "custom macro name should match the outside-quote positional command scope",
+        );
         const argOne = tokenWithText(tokens[1], "arg_one");
         assert.ok(argOne, "expected an 'arg_one' token");
         assert.ok(

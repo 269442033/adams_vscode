@@ -73,6 +73,10 @@
 					}
 				},
 				{
+					"name": "command.command.positional",
+					"match": "(?<=\")([ \\t]*)([A-Za-z_][A-Za-z0-9_]*)(?=[ \\t]+)"
+				},
+				{
 					"name": "punctuation.definition.string.begin.adams_cmd",
 					"match": "^[ \\t]*\""
 				},

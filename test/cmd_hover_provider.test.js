@@ -593,3 +593,49 @@ suite("cmd_hover_provider — numeric literal guard", () => {
         assert.ok(result instanceof vscode.Hover);
     });
 });
+
+
+// ---------------------------------------------------------------------------
+// Quoted command statements
+// ---------------------------------------------------------------------------
+
+suite("cmd_hover_provider — quoted command hover", () => {
+    test("resolves command hover inside a multi-line quoted command", () => {
+        const provider = cmd_hover_provider(new Map(), VIEW_COMMANDS, COMMAND_DOCS, null);
+        const lines = [
+            '"marker create &",  &',
+            '"   marker_name=.model.m1 &",  &',
+            '"   location=0,0,0"',
+        ];
+
+        const first = provider.provideHover(makeDocument(lines, "marker"), pos0, null);
+        assert.ok(first instanceof vscode.Hover);
+        assert.ok(hover_text(first).includes("marker create"));
+
+        const second = provider.provideHover(makeDocument(lines, "create"), pos0, null);
+        assert.ok(second instanceof vscode.Hover);
+        assert.ok(hover_text(second).includes("marker create"));
+    });
+
+    test("resolves command hover when the command key spans quoted continuation lines", () => {
+        const provider = cmd_hover_provider(new Map(), VIEW_COMMANDS, COMMAND_DOCS, null);
+        const lines = [
+            '"simulation &",  &',
+            '"   single_run &",  &',
+            '"   transient end_time=5.0"',
+        ];
+
+        const doc = makeDocument(lines, "transient");
+        const result = provider.provideHover(doc, new vscode.Position(2, 5), null);
+        assert.ok(result instanceof vscode.Hover);
+        assert.ok(hover_text(result).includes("simulation single_run transient"));
+    });
+
+    test("resolves command hover in a single-line quoted command", () => {
+        const provider = cmd_hover_provider(new Map(), VIEW_COMMANDS, COMMAND_DOCS, null);
+        const doc = makeDocument('"marker create marker_name=.model.m1"', "marker");
+        const result = provider.provideHover(doc, pos0, null);
+        assert.ok(result instanceof vscode.Hover);
+        assert.ok(hover_text(result).includes("marker create"));
+    });
+});

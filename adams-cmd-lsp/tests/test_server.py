@@ -1695,6 +1695,45 @@ def test_hover_cursor_on_argument_value_returns_command_hover(monkeypatch):
     assert "# cdm wear" in result.contents.value
 
 
+def test_hover_registry_macro_in_quoted_command(monkeypatch):
+    """Hover on a workspace macro invocation inside quoted command lines works."""
+    from adams_cmd_lsp.macros import MacroRegistry, MacroDefinition, MacroParameter
+    reg = MacroRegistry()
+    reg.register(MacroDefinition(
+        command="cdm wear",
+        parameters={
+            "part": MacroParameter(name="part", type_str="part", docstring="The part"),
+        },
+        source_file="/wear.mac",
+        line=0,
+        description="Compute wear",
+    ))
+    uri = "file:///test.cmd"
+    text = '"cdm wear &",  &\n"   part=p1"\n'
+    monkeypatch.setattr(srv, "server", _make_mock_doc(text, uri))
+    srv._schema = Schema.load()
+    srv._macro_registry = reg
+
+    params = types.HoverParams(
+        text_document=types.TextDocumentIdentifier(uri=uri),
+        position=types.Position(line=0, character=1),
+    )
+    result = srv.hover(params)
+    assert result is not None
+    assert "# cdm wear" in result.contents.value
+    assert "Compute wear" in result.contents.value
+
+    # Argument name inside the quoted continuation line
+    arg_params = types.HoverParams(
+        text_document=types.TextDocumentIdentifier(uri=uri),
+        position=types.Position(line=1, character=4),
+    )
+    arg_result = srv.hover(arg_params)
+    assert arg_result is not None
+    assert "`part`" in arg_result.contents.value
+    assert "The part" in arg_result.contents.value
+
+
 # ---------------------------------------------------------------------------
 # find_references
 # ---------------------------------------------------------------------------

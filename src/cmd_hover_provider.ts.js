@@ -1,29 +1,73 @@
 const vscode = require("vscode");
 const { strip_argument_pairs } = require("./cmd_completion_provider.ts.js");
 
+// A physical line wrapped as one double-quoted command chunk, optionally
+// followed by a comma left over after removing the outer continuation '&'.
+const QUOTED_SEGMENT_RE = /^([ \t]*)(")((?:\\.|[^"\\])*)(")[ \t]*,?[ \t]*$/;
+
+/** Strip an inline Adams ! comment and a trailing outer continuation '&'. */
+function strip_comment_and_outer_continuation(text) {
+    return text
+        .replace(/\s*!.*$/, "")
+        .replace(/&[ \t]*$/, "")
+        .trimEnd();
+}
+
+/**
+ * Unwrap one double-quoted command chunk. Returns null when the line is not a
+ * single quoted segment. Leading/trailing whitespace inside the quotes and a
+ * trailing in-quote continuation '&' are removed, matching the LSP parser.
+ * @param {string} text
+ * @returns {string|null}
+ */
+function unwrap_quoted_segment(text) {
+    const m = text.match(QUOTED_SEGMENT_RE);
+    if (!m) return null;
+    let inner = m[3].trim();
+    if (!inner) return "";
+    if (inner.endsWith("&")) inner = inner.slice(0, -1).replace(/[ \t]+$/, "");
+    return inner;
+}
+
 /**
  * Walks backward through & continuation lines and returns the FULL current line
  * joined with any preceding continuation lines. Unlike get_full_command_context,
  * this includes the entire current line (not truncated at the cursor position) so
  * that the first keyword of a multi-word command is always visible in the context.
- * Inline Adams ! comments are stripped from each line before joining.
+ * Inline Adams ! comments are stripped from each line before joining. Quoted
+ * command statements (each physical line wrapped in double quotes, e.g.
+ * `"marker create &", &`) are unwrapped so the quotes/continuation scaffolding
+ * does not hide the command key.
  * @param {object} document
  * @param {object} position
  * @returns {string}
  */
 function get_full_command_text(document, position) {
-    const strip_comment = (text) => text.replace(/\s*!.*$/, "");
-    const parts = [strip_comment(document.lineAt(position.line).text)];
+    const raw_lines = [document.lineAt(position.line).text];
     let line_no = position.line - 1;
     while (line_no >= 0) {
         const prev_text = document.lineAt(line_no).text;
-        if (/&[ \t]*(!.*)?$/.test(prev_text)) {
-            parts.unshift(prev_text.replace(/&[ \t]*(!.*)?$/, "").trimEnd());
+        if (/&[ \t]*(?:!.*)?$/.test(prev_text.trimEnd())) {
+            raw_lines.unshift(prev_text);
             line_no--;
         } else {
             break;
         }
     }
+
+    const first_part = strip_comment_and_outer_continuation(raw_lines[0]);
+    const first_unwrapped = unwrap_quoted_segment(first_part);
+    const is_quoted_command =
+        first_unwrapped !== null && /^[A-Za-z_]/.test(first_unwrapped);
+
+    const parts = raw_lines.map((raw) => {
+        const part = strip_comment_and_outer_continuation(raw);
+        if (is_quoted_command) {
+            const unwrapped = unwrap_quoted_segment(part);
+            if (unwrapped !== null) return unwrapped;
+        }
+        return part;
+    });
     return parts.join(" ");
 }
 

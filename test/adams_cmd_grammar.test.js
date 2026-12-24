@@ -993,4 +993,43 @@ suite("adams_cmd grammar — quoted command statements", () => {
         const model = tokenWithText(tokens[2], "model");
         assert.ok(model && model.scopes.includes("command.command"), "model should be command.command");
     });
+
+    test("workspace custom macro quoted command is not tokenised as a string", () => {
+        const lines = [
+            '"my_custom_macro &",  &',
+            '"   arg_one=1 &",  &',
+            '"   arg_two=$f_value"',
+        ];
+        const tokens = tokenizeLines(grammar, lines);
+        tokens.forEach((lineTokens, idx) => {
+            assert.ok(
+                !lineHasScope(lineTokens, "string.quoted.double.adams_cmd"),
+                `custom macro line ${idx + 1} should not carry string.quoted.double.adams_cmd`,
+            );
+            assert.ok(
+                lineHasScope(lineTokens, "meta.quoted-command.adams_cmd"),
+                `custom macro line ${idx + 1} should carry meta.quoted-command.adams_cmd`,
+            );
+        });
+        const argOne = tokenWithText(tokens[1], "arg_one");
+        assert.ok(argOne, "expected an 'arg_one' token");
+        assert.ok(
+            argOne.scopes.includes("command.argument"),
+            "custom macro arguments should be command.argument",
+        );
+    });
+
+    test("single-line custom macro quoted command with an argument is not a string", () => {
+        const tokens = tokenizeLines(grammar, ['"my_custom_macro arg_one=1"']);
+        assert.ok(
+            !lineHasScope(tokens[0], "string.quoted.double.adams_cmd"),
+            "custom macro line should not carry string.quoted.double.adams_cmd",
+        );
+        assert.ok(
+            lineHasScope(tokens[0], "meta.quoted-command.adams_cmd"),
+            "custom macro line should carry meta.quoted-command.adams_cmd",
+        );
+        const arg = tokenWithText(tokens[0], "arg_one");
+        assert.ok(arg && arg.scopes.includes("command.argument"));
+    });
 });

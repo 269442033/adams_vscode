@@ -421,3 +421,27 @@ def test_compute_tokens_quoted_command_emits_tokens():
         (0, 7, 11, srv._TOKEN_TYPE_PARAMETER, 0),  # "marker_name"
         (1, 4, 8, srv._TOKEN_TYPE_PARAMETER, 0),   # "location"
     ]
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_compute_tokens_quoted_workspace_macro_emits_tokens():
+    """A workspace macro invocation wrapped in quoted command lines emits tokens."""
+    registry = MacroRegistry()
+    registry.register(MacroDefinition(
+        command="cdm wear",
+        parameters={"part": None},
+        source_file="/fake/wear.mac",
+        line=0,
+    ))
+    srv._macro_registry = registry
+
+    text = '"cdm wear &",  &\n"   part=p1"\n'
+    data = srv._compute_semantic_tokens(text, "file:///test.cmd")
+    tokens = [(data[i], data[i + 1], data[i + 2], data[i + 3], data[i + 4])
+              for i in range(0, len(data), 5)]
+    assert tokens == [
+        (0, 1, 3, srv._TOKEN_TYPE_KEYWORD, 0),    # "cdm"
+        (0, 4, 4, srv._TOKEN_TYPE_KEYWORD, 0),    # "wear"
+        (1, 4, 4, srv._TOKEN_TYPE_PARAMETER, 0),  # "part"
+    ]

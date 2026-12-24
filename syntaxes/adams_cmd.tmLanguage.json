@@ -3,6 +3,9 @@
 	"name": "Adams CMD",
 	"patterns": [		
 		{
+			"include": "#quoted-command"
+		},
+		{
 			"include": "#numerics"
 		},
 		{
@@ -46,6 +49,84 @@
 		}
 	],
 	"repository": {
+		"quoted-command": {
+			"name": "meta.quoted-command.adams_cmd",
+			"begin": "^([ \\t]*)(\")(?=[ \\t]*(?i:acar|assembly|analysis|ana|animation|ani|toolkit|check_messages|clearance|callback|color|constraint|contact|contour_plot|data_element|data|defaults|def|display_attributes|display|disp|entity|ent|executive_control|exec|fepart_node|file|fi|floating_marker|force|function|geometry|geom|graphic_results|group|hardcopy|help|highlight|hotspots|info_window|info|inf|interface|int|language|library|lib|list_info|list|li|macro|mac|marker|mar|material|mat|mdi|measure|measure_display|model|mod|move|multi_run_analysis|notes|numeric_results|numeric|optimize|output_control|output|out|panel|part|pause|plot3D|plotcurve3d|plugin|point|ptemplate|report|section|simulation|sim|stereo|submit|system|sys|time|ude|undo|variable|var|view|xy_plots|xy_plot|colors|analysis|animation|toolkit|putenv|break|check_messages|clearance|callback|color|constraint|contact|continue|contour_plot|data_element|defaults|default|display_attributes|else|elseif|end|entity|executive_control|fepart_node|FePart_Node|file|floating_marker|for|force|function|geometry|graphic_results|group|hardcopy|help|highlight|hotspots|if|info_window|interface|Interface|language|library|list_info|macro|marker|material|mdi|measure|measure_display|model|move|multi_run_analysis|multi_run|notes|numeric_results|optimize|output_control|panel|part|Part|pause|plot3D|plugin|point|ptemplate|report|return|section|simulation|stereo|submit|system|time|ude|undo|variable|view|while|xy_plots)\\b(?![ \\t]*=))",
+			"beginCaptures": {
+				"2": {
+					"name": "punctuation.definition.string.begin.adams_cmd"
+				}
+			},
+			"end": "((?<!\\\\)\")(?=[ \\t]*(?:!.*)?$)|^(?![ \\t]*(?:\"|&))",
+			"endCaptures": {
+				"1": {
+					"name": "punctuation.definition.string.end.adams_cmd"
+				}
+			},
+			"patterns": [
+				{
+					"match": "(?<=\")([ \\t]*)((?i:acar|assembly|analysis|ana|animation|ani|toolkit|check_messages|clearance|callback|color|constraint|contact|contour_plot|data_element|data|defaults|def|display_attributes|display|disp|entity|ent|executive_control|exec|fepart_node|file|fi|floating_marker|force|function|geometry|geom|graphic_results|group|hardcopy|help|highlight|hotspots|info_window|info|inf|interface|int|language|library|lib|list_info|list|li|macro|mac|marker|mar|material|mat|mdi|measure|measure_display|model|mod|move|multi_run_analysis|notes|numeric_results|numeric|optimize|output_control|output|out|panel|part|pause|plot3D|plotcurve3d|plugin|point|ptemplate|report|section|simulation|sim|stereo|submit|system|sys|time|ude|undo|variable|var|view|xy_plots|xy_plot|colors|analysis|animation|toolkit|putenv|break|check_messages|clearance|callback|color|constraint|contact|continue|contour_plot|data_element|defaults|default|display_attributes|else|elseif|end|entity|executive_control|fepart_node|FePart_Node|file|floating_marker|for|force|function|geometry|graphic_results|group|hardcopy|help|highlight|hotspots|if|info_window|interface|Interface|language|library|list_info|macro|marker|material|mdi|measure|measure_display|model|move|multi_run_analysis|multi_run|notes|numeric_results|optimize|output_control|panel|part|Part|pause|plot3D|plugin|point|ptemplate|report|return|section|simulation|stereo|submit|system|time|ude|undo|variable|view|while|xy_plots)\\b(?![ \\t]*=))",
+					"captures": {
+						"2": {
+							"name": "command.command"
+						}
+					}
+				},
+				{
+					"name": "punctuation.definition.string.begin.adams_cmd",
+					"match": "^[ \\t]*\""
+				},
+				{
+					"name": "punctuation.definition.string.end.adams_cmd",
+					"match": "(?<!\\\\)\"(?=[ \\t]*(?:,[ \\t]*)?&)"
+				},
+				{
+					"name": "keyword.continuation",
+					"match": "&(?=[ \\t]*\")"
+				},
+				{
+					"name": "keyword.continuation",
+					"match": "&(?=[ \\t]*(?:!.*)?$)"
+				},
+				{
+					"name": "string.quoted.single.adams_cmd",
+					"begin": "'",
+					"end": "('|$)",
+					"patterns": [
+						{
+							"name": "constant.character.escape.adams_cmd",
+							"match": "\\\\."
+						},
+						{
+							"name": "variable.patterns.parameter.reference",
+							"match": "\\$('?)([a-zA-Z0-9_]*)\\1"
+						}
+					]
+				},
+				{
+					"name": "command.argument",
+					"match": "[A-Za-z_][A-Za-z0-9_]*(?=[ \\t]*=)"
+				},
+				{
+					"include": "#commands"
+				},
+				{
+					"include": "#keywords"
+				},
+				{
+					"include": "#functions"
+				},
+				{
+					"include": "#variables"
+				},
+				{
+					"include": "#numerics"
+				},
+				{
+					"include": "#comments"
+				}
+			]
+		},
         "py": {
             "patterns": [
                 {

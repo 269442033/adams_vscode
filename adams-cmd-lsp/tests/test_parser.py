@@ -840,3 +840,81 @@ def test_command_key_end_column_stops_at_first_line():
     from adams_cmd_lsp.parser import command_key_end_column
     stmt = [s for s in parse("cdm  wear &\n   extra_kw arg=1\n") if not s.is_blank][0]
     assert command_key_end_column(stmt) == len("cdm  wear")
+
+
+# ---------------------------------------------------------------------------
+# Quoted command statements
+# ---------------------------------------------------------------------------
+
+_QUOTED_COMMAND = (
+    '"acar analysis suspension svc submit &",  &\n'
+    '"   assembly=$o_suspension &",  &\n'
+    '"   output_prefix=$\'f_prefix\' &",  &\n'
+    '"   nsteps=100 &",  &\n'
+    '"   analysis_mode=\'interactive\' &",  &\n'
+    '"   vertical_input=\'wheel_center_height\' &",  &\n'
+    '"   vertical_force=$f_wheel_bump &",  &\n'
+    '"   wheel_roll_radius=$f_tire"\n'
+)
+
+
+def test_parse_quoted_command_statement():
+    """Lines wrapped in double quotes should parse like an unquoted command."""
+    stmts = parse(_QUOTED_COMMAND)
+    real = [s for s in stmts if not s.is_blank and not s.is_comment]
+    assert len(real) == 1
+    stmt = real[0]
+    assert stmt.command_key == 'acar analysis suspension svc submit'
+    assert [a.name for a in stmt.arguments] == [
+        'assembly', 'output_prefix', 'nsteps', 'analysis_mode',
+        'vertical_input', 'vertical_force', 'wheel_roll_radius',
+    ]
+    by_name = {a.name: a for a in stmt.arguments}
+    assert by_name['assembly'].value == '$o_suspension'
+    assert by_name['output_prefix'].value == "$'f_prefix'"
+    assert by_name['nsteps'].value == '100'
+    assert by_name['analysis_mode'].value == "'interactive'"
+    assert by_name['vertical_force'].value == '$f_wheel_bump'
+    assert by_name['wheel_roll_radius'].value == '$f_tire'
+
+
+def test_parse_quoted_command_token_positions():
+    """Positions must point inside the quotes at the original source columns."""
+    stmts = parse(_QUOTED_COMMAND)
+    stmt = [s for s in stmts if not s.is_blank and not s.is_comment][0]
+    assert stmt.command_key_tokens == [
+        ('acar', 0, 1),
+        ('analysis', 0, 6),
+        ('suspension', 0, 15),
+        ('svc', 0, 26),
+        ('submit', 0, 30),
+    ]
+    by_name = {a.name: a for a in stmt.arguments}
+    assert (by_name['assembly'].name_line, by_name['assembly'].name_column) == (1, 4)
+    assert (by_name['assembly'].value_line, by_name['assembly'].value_column) == (1, 13)
+    assert (by_name['wheel_roll_radius'].name_line, by_name['wheel_roll_radius'].name_column) == (7, 4)
+    assert (by_name['wheel_roll_radius'].value_line, by_name['wheel_roll_radius'].value_column) == (7, 22)
+
+
+def test_parse_single_line_quoted_command():
+    stmts = parse('"marker create marker_name=.model.m1"\n')
+    real = [s for s in stmts if not s.is_blank and not s.is_comment]
+    assert len(real) == 1
+    assert real[0].command_key == 'marker create'
+    assert [a.name for a in real[0].arguments] == ['marker_name']
+
+
+def test_parse_quoted_command_leaves_quoted_array_arguments_untouched():
+    """A normal command with a quoted array continuation must not be de-quoted."""
+    text = (
+        'macro create macro=.mdi.MyMacro &\n'
+        '  commands= &\n'
+        '     "undo begin suppres=yes" , &\n'
+        '     "undo end"\n'
+    )
+    stmts = parse(text)
+    real = [s for s in stmts if not s.is_blank and not s.is_comment]
+    assert len(real) == 1
+    assert real[0].command_key == 'macro create'
+    cmd_arg = next(a for a in real[0].arguments if a.name == 'commands')
+    assert '"undo end"' in cmd_arg.value

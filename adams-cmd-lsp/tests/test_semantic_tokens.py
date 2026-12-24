@@ -402,3 +402,22 @@ def test_compute_tokens_mixed_builtin_and_macro():
     # "cdm" on line 1 should have delta_line=1 from the last token on line 0
     cdm_token = next(t for t in tokens if t[3] == srv._TOKEN_TYPE_KEYWORD and t[2] == 3)
     assert cdm_token[0] == 1  # delta_line from previous token on line 0
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_compute_tokens_quoted_command_emits_tokens():
+    """Quoted command statements should get semantic tokens at their real positions."""
+    text = (
+        '"marker create marker_name=.model.m1 &",  &\n'
+        '"   location=0,0,0"\n'
+    )
+    data = srv._compute_semantic_tokens(text, "file:///test.cmd")
+    tokens = [(data[i], data[i + 1], data[i + 2], data[i + 3], data[i + 4])
+              for i in range(0, len(data), 5)]
+    assert tokens == [
+        (0, 1, 6, srv._TOKEN_TYPE_KEYWORD, 0),    # "marker" (after opening quote)
+        (0, 7, 6, srv._TOKEN_TYPE_KEYWORD, 0),    # "create"
+        (0, 7, 11, srv._TOKEN_TYPE_PARAMETER, 0),  # "marker_name"
+        (1, 4, 8, srv._TOKEN_TYPE_PARAMETER, 0),   # "location"
+    ]

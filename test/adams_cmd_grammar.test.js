@@ -825,3 +825,172 @@ suite("adams_cmd grammar — macro frontmatter", () => {
         );
     });
 });
+
+// ---------------------------------------------------------------------------
+
+suite("adams_cmd grammar — quoted command statements", () => {
+    let grammar;
+
+    suiteSetup(async () => {
+        grammar = await loadGrammar();
+    });
+
+    // Commands whose physical lines are each wrapped in double quotes and
+    // concatenated with `", &` / in-quote `&` continuations.  The quotes are
+    // syntactic scaffolding: the content should be highlighted like a normal
+    // unquoted command.
+    const SAMPLE = [
+        '"acar analysis suspension svc submit &",  &',
+        '"   assembly=$o_suspension &",  &',
+        '"   output_prefix=$\'f_prefix\' &",  &',
+        '"   nsteps=100 &",  &',
+        '"   analysis_mode=\'interactive\' &",  &',
+        '"   vertical_input=\'wheel_center_height\' &",  &',
+        '"   vertical_force=$f_wheel_bump &",  &',
+        '"   wheel_roll_radius=$f_tire"',
+    ];
+
+    function tokenWithText(lineTokens, text) {
+        return lineTokens.find((t) => t.text === text);
+    }
+
+    test("quoted command block is not tokenised as a double-quoted string", () => {
+        const tokens = tokenizeLines(grammar, SAMPLE);
+        tokens.forEach((lineTokens, idx) => {
+            assert.ok(
+                !lineHasScope(lineTokens, "string.quoted.double.adams_cmd"),
+                `line ${idx + 1} should not carry string.quoted.double.adams_cmd`,
+            );
+            assert.ok(
+                lineHasScope(lineTokens, "meta.quoted-command.adams_cmd"),
+                `line ${idx + 1} should carry meta.quoted-command.adams_cmd`,
+            );
+        });
+    });
+
+    test("quoted command keywords and arguments are highlighted", () => {
+        const tokens = tokenizeLines(grammar, SAMPLE);
+
+        const acar = tokenWithText(tokens[0], "acar");
+        assert.ok(acar, "expected an 'acar' token");
+        assert.ok(acar.scopes.includes("command.command"), "acar should be command.command");
+
+        const assembly = tokenWithText(tokens[1], "assembly");
+        assert.ok(assembly, "expected an 'assembly' token");
+        assert.ok(
+            assembly.scopes.includes("command.argument"),
+            "argument names should be command.argument",
+        );
+
+        const wheelArg = tokenWithText(tokens[7], "wheel_roll_radius");
+        assert.ok(wheelArg, "expected a 'wheel_roll_radius' token");
+        assert.ok(
+            wheelArg.scopes.includes("command.argument"),
+            "argument names should be command.argument",
+        );
+    });
+
+    test("quoted command values keep their normal highlighting", () => {
+        const tokens = tokenizeLines(grammar, SAMPLE);
+
+        const varRef = tokenWithText(tokens[1], "$o_suspension");
+        assert.ok(varRef, "expected a '$o_suspension' token");
+        assert.ok(
+            varRef.scopes.includes("parameter.reference"),
+            "variables should be parameter.reference",
+        );
+
+        const quotedParam = tokenWithText(tokens[2], "$'f_prefix'");
+        assert.ok(quotedParam, "expected a \"$'f_prefix'\" token");
+        assert.ok(
+            quotedParam.scopes.includes("parameter.reference"),
+            "quoted parameter references should be parameter.reference",
+        );
+
+        const number = tokenWithText(tokens[3], "100");
+        assert.ok(number, "expected a '100' token");
+        assert.ok(number.scopes.includes("constant.numeric"), "numbers should be constant.numeric");
+
+        const singleString = tokenWithText(tokens[4], "interactive");
+        assert.ok(singleString, "expected an 'interactive' token");
+        assert.ok(
+            singleString.scopes.includes("string.quoted.single.adams_cmd"),
+            "single-quoted values should keep string.quoted.single.adams_cmd",
+        );
+
+        const finalRef = tokenWithText(tokens[7], "$f_tire");
+        assert.ok(finalRef, "expected a '$f_tire' token");
+        assert.ok(
+            finalRef.scopes.includes("parameter.reference"),
+            "variables should be parameter.reference",
+        );
+    });
+
+    test("quoted command quotes and continuation markers get punctuation/continuation scopes", () => {
+        const tokens = tokenizeLines(grammar, SAMPLE);
+
+        const openQuote = tokens[0][0];
+        assert.strictEqual(openQuote.text, '"');
+        assert.ok(
+            openQuote.scopes.includes("punctuation.definition.string.begin.adams_cmd"),
+            "opening quote should be punctuation.definition.string.begin.adams_cmd",
+        );
+
+        const ampTokens = tokens[0].filter((t) => t.text === "&");
+        assert.strictEqual(ampTokens.length, 2, "expected in-quote and trailing '&' tokens");
+        ampTokens.forEach((t) => {
+            assert.ok(
+                t.scopes.includes("keyword.continuation"),
+                "continuation markers should be keyword.continuation",
+            );
+        });
+
+        const lastTokens = tokens[7];
+        const closeQuote = lastTokens[lastTokens.length - 1];
+        assert.strictEqual(closeQuote.text, '"');
+        assert.ok(
+            closeQuote.scopes.includes("punctuation.definition.string.end.adams_cmd"),
+            "closing quote should be punctuation.definition.string.end.adams_cmd",
+        );
+    });
+
+    test("normal highlighting resumes on the line after the closing quote", () => {
+        const lines = SAMPLE.concat(['model create model_name="m1"']);
+        const tokens = tokenizeLines(grammar, lines);
+
+        assert.ok(
+            !lineHasScope(tokens[8], "meta.quoted-command.adams_cmd"),
+            "line after the quoted command should not stay in the quoted-command block",
+        );
+        const model = tokenWithText(tokens[8], "model");
+        assert.ok(model && model.scopes.includes("command.command"), "model should be command.command");
+    });
+
+    test("ordinary double-quoted string at line start is still a string", () => {
+        const tokens = tokenizeLines(grammar, ['"hello world"']);
+        assert.ok(
+            lineHasScope(tokens[0], "string.quoted.double.adams_cmd"),
+            "a quoted string not starting with a command keyword stays a string",
+        );
+        assert.ok(
+            !lineHasScope(tokens[0], "meta.quoted-command.adams_cmd"),
+            "ordinary quoted string should not enter the quoted-command block",
+        );
+    });
+
+    test("unterminated quoted command block does not swallow following normal lines", () => {
+        const lines = [
+            '"acar analysis suspension svc submit &",  &',
+            '"   nsteps=100 &',
+            'model create model_name="m1"',
+        ];
+        const tokens = tokenizeLines(grammar, lines);
+
+        assert.ok(
+            !lineHasScope(tokens[2], "meta.quoted-command.adams_cmd"),
+            "a non-quoted line should end the quoted-command block",
+        );
+        const model = tokenWithText(tokens[2], "model");
+        assert.ok(model && model.scopes.includes("command.command"), "model should be command.command");
+    });
+});

@@ -111,6 +111,51 @@ def _strip_continuation(line: str) -> str:
     return stripped
 
 
+# A physical line consisting of one double-quoted segment (optionally followed by
+# a comma left over after removing the outer continuation '&').  Adams accepts
+# whole commands wrapped in double quotes, one quoted chunk per physical line,
+# e.g.:
+#     "acar analysis suspension svc submit &",  &
+#     "   assembly=$o_suspension &",  &
+#     "   wheel_roll_radius=$f_tire"
+# The quote wrapper and the '&' inside the quotes are syntactic scaffolding --
+# the real command is the concatenation of the chunk contents.
+_QUOTED_SEGMENT_RE = re.compile(r'^([ \t]*)(")((?:\\.|[^"\\])*)(")[ \t]*,?[ \t]*$')
+
+
+def _dequote_segment(text_part: str) -> Optional[Tuple[str, List[int]]]:
+    """Unwrap one double-quoted command chunk.
+
+    ``text_part`` is a line after comment and outer continuation '&' stripping.
+    Returns ``(unwrapped_text, column_indices)`` where ``column_indices`` maps
+    each character of ``unwrapped_text`` back to its original column in the
+    physical line, or ``None`` if the line is not a single quoted segment.
+
+    Leading/trailing whitespace inside the quotes and a trailing in-quote '&'
+    line-continuation marker are removed as well.
+    """
+    m = _QUOTED_SEGMENT_RE.match(text_part)
+    if not m:
+        return None
+
+    inner_start = m.start(3)
+    inner = m.group(3)
+    stripped = inner.strip(' \t')
+    if not stripped:
+        return '', []
+
+    new_start = inner_start + (len(inner) - len(inner.lstrip(' \t')))
+    new_end = new_start + len(stripped)
+
+    # Drop the in-quote continuation marker, e.g. `submit &"` -> `submit`
+    if stripped.endswith('&'):
+        new_end -= 1
+        while new_end > new_start and text_part[new_end - 1] in ' \t':
+            new_end -= 1
+
+    return text_part[new_start:new_end], list(range(new_start, new_end))
+
+
 # ---------------------------------------------------------------------------
 # Continuation-line grouping
 # ---------------------------------------------------------------------------
@@ -150,6 +195,20 @@ def _group_continuation_lines(
         char_pos = 0
         in_continuation = False  # True after the first real continuation line
 
+        # Quoted command statements wrap each physical line in double quotes
+        # (see _dequote_segment).  Detect the construct from the first line of
+        # the group so ordinary quoted array values in other commands (e.g.
+        # `macro create commands= "..." , &`) keep their existing parsing.
+        first_raw = lines[start]
+        first_is_cont = _is_continuation(first_raw)
+        first_part = _strip_continuation(first_raw) if first_is_cont else _strip_comment(first_raw)
+        first_dequoted = _dequote_segment(first_part)
+        is_quoted_command_group = bool(
+            first_dequoted is not None
+            and first_dequoted[0]
+            and (first_dequoted[0][0].isalpha() or first_dequoted[0][0] == '_')
+        )
+
         while i < n:
             raw = lines[i]
 
@@ -171,10 +230,16 @@ def _group_continuation_lines(
 
             is_cont = _is_continuation(raw)
             text_part = _strip_continuation(raw) if is_cont else _strip_comment(raw)
+            col_indices = list(range(len(text_part)))
+
+            if is_quoted_command_group:
+                dequoted = _dequote_segment(text_part)
+                if dequoted is not None:
+                    text_part, col_indices = dequoted
 
             # Build per-character offset mapping for this segment
-            for col, ch in enumerate(text_part):
-                offsets.append((char_pos, i, col))
+            for idx, ch in enumerate(text_part):
+                offsets.append((char_pos, i, col_indices[idx]))
                 char_pos += 1
 
             # Add a space separator between joined lines (unless last segment)
@@ -182,7 +247,8 @@ def _group_continuation_lines(
             # so any error on the space points somewhere sensible.
             if is_cont:
                 # Record separator space as belonging to the continuation line
-                offsets.append((char_pos, i, len(text_part)))
+                sep_col = (col_indices[-1] + 1) if col_indices else 0
+                offsets.append((char_pos, i, sep_col))
                 char_pos += 1
                 parts.append(text_part)
                 in_continuation = True

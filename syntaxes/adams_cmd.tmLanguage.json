@@ -73,8 +73,12 @@
 					}
 				},
 				{
-					"name": "command.command.positional",
-					"match": "(?<=\")([ \\t]*)([A-Za-z_][A-Za-z0-9_]*)(?=[ \\t]+)"
+					"match": "(?<=\")([ \\t]*)([A-Za-z_][A-Za-z0-9_]*(?:[ \\t]+[A-Za-z_][A-Za-z0-9_]*)*)(?=(?:[ \\t]+[A-Za-z_][A-Za-z0-9_]*[ \\t]*=|[ \\t]*(?:[^A-Za-z0-9_=]|[0-9]|$)))",
+					"captures": {
+						"2": {
+							"name": "command.command"
+						}
+					}
 				},
 				{
 					"name": "punctuation.definition.string.begin.adams_cmd",

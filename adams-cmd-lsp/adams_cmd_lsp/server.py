@@ -16,13 +16,23 @@ import os
 import re
 import threading
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlparse, unquote, quote
 
 from pygls.lsp.server import LanguageServer
 from lsprotocol import types
 
 from .linter import lint_text, _SEVERITY_ORDER
-from .parser import parse as _parse_cmd, _find_comment_start, command_key_end_column
+from .parser import (
+    parse as _parse_cmd,
+    _find_comment_start,
+    command_key_end_column,
+    _strip_comment,
+    _is_continuation,
+    _strip_continuation,
+    _dequote_segment,
+    _extract_command_key,
+)
 from .schema import Schema
 from .diagnostics import Severity
 from .symbols import SymbolTable, build_symbol_table, _extract_eval_object_names, _EVAL_OBJECT_NAME_RE
@@ -927,7 +937,166 @@ def _product_macro_def(key: str):
     return macro_def
 
 
-def _get_command_key_at_position(text: str, line: int, uri: str):
+def _lookup_registry_command(command_key: str):
+    """Look up a workspace macro, allowing trailing bare positional values.
+
+    Multi-word macro invocations with positional arguments (e.g.
+    ``ui insert_column value``) are parsed with the bare value still attached
+    to ``command_key``.  Exact matching first, then longest token prefix.
+    """
+    if _macro_registry is None:
+        return None
+    normalised = normalize_command_key(command_key)
+    macro_def = _macro_registry.lookup_command(normalised)
+    if macro_def is not None:
+        return normalised, macro_def
+    tokens = normalised.split()
+    for end in range(len(tokens) - 1, 0, -1):
+        prefix = " ".join(tokens[:end])
+        macro_def = _macro_registry.lookup_command(prefix)
+        if macro_def is not None:
+            return prefix, macro_def
+    return None
+
+
+def _quoted_line_segment(raw_line: str):
+    """Return (inner_text, original_column_indices) for one quoted command line."""
+    part = _strip_continuation(raw_line) if _is_continuation(raw_line) else _strip_comment(raw_line)
+    dequoted = _dequote_segment(part)
+    if dequoted is None:
+        return None
+    inner, cols = dequoted
+    if not inner:
+        return None
+    return inner, cols
+
+
+def _builtin_command_doc(command_key: str):
+    """Return the bundled markdown documentation for a core built-in command."""
+    global _builtin_doc_index
+    try:
+        if _builtin_doc_index is None:
+            index = {}
+            here = Path(__file__).resolve()
+            candidates = []
+            if len(here.parents) > 2:
+                candidates.append(here.parents[2] / "resources" / "adams_view_commands" / "command_docs")
+            if len(here.parents) > 3:
+                candidates.append(here.parents[3] / "resources" / "adams_view_commands" / "command_docs")
+            for docs_dir in candidates:
+                if not docs_dir.is_dir():
+                    continue
+                for md_file in docs_dir.glob("*.md"):
+                    try:
+                        index[re.sub(r"[_ ]", "", md_file.stem).lower()] = md_file.read_text(encoding="utf-8")
+                    except OSError:
+                        continue
+                if index:
+                    break
+            _builtin_doc_index = index
+        key = re.sub(r"[_ ]", "", command_key).lower()
+        return _builtin_doc_index.get(key)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_builtin_doc_index = None
+
+
+def _quoted_command_fallback(text: str, line: int, character: int):
+    """Resolve hover on a quoted command line even if statement grouping missed it.
+
+    This is a safety net for generated/quirky quoted blocks (e.g. preceding
+    continuation state or unusual wrappers) where ``parse()`` did not unwrap
+    the quoted segment.  It handles workspace macros, product commands and
+    core built-in commands, as long as the cursor is on a command-key word.
+    """
+    lines = text.splitlines()
+    if not (0 <= line < len(lines)):
+        return None
+
+    current = _quoted_line_segment(lines[line])
+    if current is None:
+        return None
+    inner_text, cols = current
+
+    # Locate the cursor token inside this dequoted physical line.
+    cursor_idx = None
+    for idx, col in enumerate(cols):
+        if col <= character <= col + 1:
+            cursor_idx = idx
+            break
+    if cursor_idx is None:
+        return None
+    tok_start = cursor_idx
+    while tok_start > 0 and not inner_text[tok_start - 1].isspace():
+        tok_start -= 1
+    tok_end = cursor_idx
+    while tok_end < len(inner_text) and not inner_text[tok_end].isspace():
+        tok_end += 1
+    cursor_token = inner_text[tok_start:tok_end].lower()
+    if "=" in cursor_token:
+        return None
+
+    # Walk to the beginning of the & continuation chain (quoted lines only).
+    start = line
+    while start > 0 and _is_continuation(lines[start - 1]):
+        if _quoted_line_segment(lines[start - 1]) is None:
+            break
+        start -= 1
+
+    parts = []
+    i = start
+    while i < len(lines):
+        seg = _quoted_line_segment(lines[i])
+        if seg is None:
+            break
+        parts.append(seg[0])
+        if not _is_continuation(lines[i]):
+            break
+        i += 1
+    joined = " ".join(parts).strip()
+    if not joined:
+        return None
+
+    command_key = normalize_command_key(_extract_command_key(joined))
+    if not command_key:
+        return None
+    # Cursor must sit on a word belonging to the command key on this line.
+    if cursor_token not in command_key.split():
+        return None
+
+    col_start = cols[tok_start]
+    col_end = cols[tok_end - 1] + 1
+    span = (line, col_start, col_end)
+
+    resolved = None
+    if _schema is not None:
+        resolved, _ = _schema.resolve_command_key(command_key.split())
+    if resolved is not None:
+        if _schema is not None and _schema.is_product_command(resolved):
+            if _macro_registry is not None:
+                for key in (command_key, resolved):
+                    macro_def = _macro_registry.lookup_command(key)
+                    if macro_def is not None:
+                        return ("registry", macro_def.command, macro_def, span)
+            return ("product", resolved, _product_macro_def(resolved), span)
+        # Core built-in command: return bundled docs from the LSP as well, so
+        # hover still works inside quoted blocks when the JS provider is skipped.
+        return ("builtin", resolved, None, span)
+
+    if _macro_registry is None:
+        return None
+    found = _lookup_registry_command(command_key)
+    if found is None:
+        return None
+    matched_key, macro_def = found
+    if cursor_token not in matched_key.split():
+        return None
+    return ("registry", matched_key, macro_def, span)
+
+
+def _get_command_key_at_position(text: str, line: int, uri: str, character: Optional[int] = None):
     """Return (origin, command_key, macro_def_or_None, origin_range) for the command at *line*.
 
     *origin* is one of:
@@ -1000,9 +1169,10 @@ def _get_command_key_at_position(text: str, line: int, uri: str):
 
     # Check registry (workspace .mac files)
     if _macro_registry is not None:
-        macro_def = _macro_registry.lookup_command(command_key)
-        if macro_def is not None:
-            return ("registry", command_key, macro_def, origin_range)
+        found = _lookup_registry_command(command_key)
+        if found is not None:
+            matched_key, macro_def = found
+            return ("registry", matched_key, macro_def, origin_range)
 
     # Check inline macros defined earlier in the same file
     path = _uri_to_path(uri)
@@ -1582,12 +1752,14 @@ def hover(params: types.HoverParams):
     except Exception:  # noqa: BLE001
         return None
 
-    result = _get_command_key_at_position(text, line, uri)
+    result = _get_command_key_at_position(text, line, uri, character)
+    if result is None:
+        result = _quoted_command_fallback(text, line, character)
     if result is None:
         return None
 
     origin, command_key, macro_def, origin_range = result
-    if origin not in ("registry", "inline", "product"):
+    if origin not in ("registry", "inline", "product", "builtin"):
         return None
 
     src_line, src_col_start, src_col_end = origin_range
@@ -1639,13 +1811,42 @@ def hover(params: types.HoverParams):
                 hover_start_col = token_col
                 hover_end_col = token_col + len(token_text)
                 break
+    # On a quoted command line, also return the exact word under the cursor
+    # when it is a command-key token.  Returning a range that starts at the
+    # opening quote makes VS Code reject/anchor the hover oddly in some versions.
+    lines = text.splitlines()
+    if 0 <= line < len(lines) and _quoted_line_segment(lines[line]) is not None:
+        raw_line = lines[line]
+        if raw_line:
+            idx = max(0, min(character, len(raw_line) - 1))
+            if raw_line[idx].isspace() and idx > 0:
+                idx -= 1
+            if not raw_line[idx].isspace():
+                start = idx
+                while start > 0 and not raw_line[start - 1].isspace():
+                    start -= 1
+                end = idx + 1
+                while end < len(raw_line) and not raw_line[end].isspace():
+                    end += 1
+                while start < end and raw_line[start] in '",':
+                    start += 1
+                while end > start and raw_line[end - 1] in '",':
+                    end -= 1
+                word = raw_line[start:end].strip('",')
+                if word.lower() in command_key.split():
+                    hover_start_line = line
+                    hover_start_col = start
+                    hover_end_col = end
     hover_range = types.Range(
         start=types.Position(line=hover_start_line, character=hover_start_col),
         end=types.Position(line=hover_start_line, character=hover_end_col),
     )
 
+    builtin_md = _builtin_command_doc(command_key) if origin == "builtin" else None
     description = macro_def.description if macro_def is not None else None
-    if description:
+    if builtin_md:
+        md = builtin_md
+    elif description:
         # Replace newlines with double-newlines so each line renders as a
         # separate paragraph in Markdown (single \n is treated as a space).
         formatted_desc = description.replace("\n", "\n\n")

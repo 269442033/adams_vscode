@@ -165,6 +165,32 @@ def _is_comment_only(line: str) -> bool:
     return line.lstrip().startswith('!')
 
 
+def _starts_quoted_command_continuation(line: str) -> bool:
+    """True when *line* starts a quoted command block with an in-quote ``&``.
+
+    A quoted command block is each physical line wrapped in double quotes and
+    terminated by an in-quote ``&`` (plus the outer continuation ``&``), e.g.
+    ``"acar analysis ... &",  &``.  Such a line must start a new logical
+    statement even when the previous unquoted line also ends with ``&``.
+    Ordinary quoted string arguments (``"value", &``) do not carry an in-quote
+    ``&`` and keep the old grouping behaviour.
+    """
+    is_cont = _is_continuation(line)
+    part = _strip_continuation(line) if is_cont else _strip_comment(line)
+    match = _QUOTED_SEGMENT_RE.match(part)
+    if not match:
+        return False
+    inner = match.group(3).strip(' \t')
+    if not inner.endswith('&'):
+        return False
+    dequoted = _dequote_segment(part)
+    return bool(
+        dequoted is not None
+        and dequoted[0]
+        and (dequoted[0][0].isalpha() or dequoted[0][0] == '_')
+    )
+
+
 def _group_continuation_lines(
     lines: List[str],
 ) -> List[Tuple[int, int, str, List[Tuple[int, int, int]]]]:
@@ -227,6 +253,15 @@ def _group_continuation_lines(
                     # Empty or whitespace-only without '&' — break the group
                     i += 1
                     break
+                if not is_quoted_command_group and _starts_quoted_command_continuation(raw):
+                    # A quoted command block starts its own statement even if
+                    # the previous unquoted command ended with '&'.  Leave `i`
+                    # on this line so the outer loop groups it as quoted.
+                    # Exclude comma/equals-ending continuations: those are
+                    # quoted string arrays such as `macro create commands=`.
+                    joined_so_far = " ".join(parts).rstrip()
+                    if not joined_so_far.endswith(("=", ",")):
+                        break
 
             is_cont = _is_continuation(raw)
             text_part = _strip_continuation(raw) if is_cont else _strip_comment(raw)

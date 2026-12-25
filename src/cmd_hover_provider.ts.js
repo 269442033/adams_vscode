@@ -43,6 +43,35 @@ function unwrap_quoted_segment(text) {
  * @returns {string}
  */
 function get_full_command_text(document, position) {
+    const current_part = strip_comment_and_outer_continuation(
+        document.lineAt(position.line).text,
+    );
+    const current_unwrapped = unwrap_quoted_segment(current_part);
+
+    // If the current line is a quoted command chunk, isolate the contiguous
+    // quoted continuation block around it.  Do not let an unrelated unquoted
+    // "&" line above (or a leading scaffold line) poison the command text.
+    if (current_unwrapped !== null) {
+        const quoted_lines = [document.lineAt(position.line).text];
+        let line_no = position.line - 1;
+        while (line_no >= 0) {
+            const prev_text = document.lineAt(line_no).text;
+            if (!/&[ \t]*(?:!.*)?$/.test(prev_text.trimEnd())) break;
+            const prev_part = strip_comment_and_outer_continuation(prev_text);
+            if (unwrap_quoted_segment(prev_part) === null) break;
+            quoted_lines.unshift(prev_text);
+            line_no--;
+        }
+        return quoted_lines
+            .map((raw) =>
+                unwrap_quoted_segment(
+                    strip_comment_and_outer_continuation(raw),
+                ),
+            )
+            .filter((part) => part !== null)
+            .join(" ");
+    }
+
     const raw_lines = [document.lineAt(position.line).text];
     let line_no = position.line - 1;
     while (line_no >= 0) {

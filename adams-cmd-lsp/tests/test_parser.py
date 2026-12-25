@@ -918,3 +918,22 @@ def test_parse_quoted_command_leaves_quoted_array_arguments_untouched():
     assert real[0].command_key == 'macro create'
     cmd_arg = next(a for a in real[0].arguments if a.name == 'commands')
     assert '"undo end"' in cmd_arg.value
+
+
+def test_parse_quoted_command_starts_new_statement_after_unquoted_continuation():
+    """A quoted command block must not merge into a preceding '&' command."""
+    text = (
+        'model create model_name=prev &\n'
+        '"acar analysis suspension svc submit &",  &\n'
+        '"   assembly=$o_suspension &",  &\n'
+        '"   wheel_roll_radius=$f_tire"\n'
+    )
+    stmts = parse(text)
+    real = [s for s in stmts if not s.is_blank and not s.is_comment]
+    assert [s.command_key for s in real] == [
+        'model create',
+        'acar analysis suspension svc submit',
+    ]
+    assert real[1].line_start == 1
+    assert real[1].line_end == 3
+    assert [a.name for a in real[1].arguments] == ['assembly', 'wheel_roll_radius']

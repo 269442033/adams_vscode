@@ -1013,3 +1013,113 @@ def test_parse_macro_create_commands_stays_plain_string_array_but_not_placeholde
     cmd_arg = next(a for a in outer.arguments if a.name == 'commands')
     assert '"undo end"' in cmd_arg.value
     assert len(outer.embedded_commands) == 2
+
+
+def test_parse_push_button_full_review_sample_integration():
+    """Full interface push_button sample: 9 array elements, 1 placeholder, 8 commands."""
+    from adams_cmd_lsp.schema import Schema
+    from adams_cmd_lsp.parser import (
+        iter_executable_embedded_commands,
+        iter_executable_embedded_statements,
+    )
+
+    text = (
+        'interface push_button modify push_button = .vd.full_vehicle.b_switch commands = "!",  &\n'
+        '    "vd tool check_exist assembly=\'$o_vehicle\'", &\n'
+        '    "vd ui warning_model_change", &\n'
+        '    "acar files assembly switch assembly=$o_vehicle testrig=.__MDI_SPMM_TESTRIG silent=yes alert=no ", &\n'
+        '    "if condition=(!gui_upd_assytestrig_omenu(.vd.full_vehicle.o_vehicle, \'__MDI_SDI_TESTRIG\'))", &\n'
+        '    "end", &\n'
+        '    "if condition=(!gui_upd_assytestrig_omenu(.vd.full_vehicle.tc_main.c_spmm.o_vehicle_kc, \'__MDI_SPMM_TESTRIG\'))", &\n'
+        '    "interface option execute option=.vd.full_vehicle.tc_main.c_spmm.o_vehicle_kc", &\n'
+        '    "end"\n'
+    )
+    statements = parse(text)
+    assert len(statements) == 1
+    outer = statements[0]
+    assert outer.command_key == "interface push_button modify"
+    embedded = outer.embedded_commands
+    assert len(embedded) == 9
+    assert embedded[0].is_placeholder is True
+    assert embedded[0].statements == []
+    assert [e.statements[0].command_key for e in embedded[1:]] == [
+        "vd tool check_exist",
+        "vd ui warning_model_change",
+        "acar files assembly switch",
+        "if",
+        "end",
+        "if",
+        "interface option execute",
+        "end",
+    ]
+    assert embedded[4].statements[0].is_control_flow
+    assert embedded[5].statements[0].command_key == "end"
+    assert embedded[6].statements[0].is_control_flow
+    assert embedded[7].statements[0].command_key == "interface option execute"
+    assert embedded[8].statements[0].command_key == "end"
+
+    schema = Schema.load()
+    assert len(iter_executable_embedded_commands(statements, schema)) == 8
+    assert len(iter_executable_embedded_statements(statements, schema)) == 8
+    # Source coordinates of each element point at its original quoted line.
+    for idx in range(1, 9):
+        assert embedded[idx].source_start_line == idx
+        assert embedded[idx].source_start_column == 4
+
+
+def test_executable_embedded_filter_protects_macro_create_commands():
+    """Schema gate excludes macro create commands= from executable embedded commands."""
+    from adams_cmd_lsp.schema import Schema
+    from adams_cmd_lsp.parser import (
+        iter_executable_embedded_commands,
+        iter_executable_embedded_statements,
+        is_executable_embedded_argument,
+    )
+
+    text = (
+        'macro create macro=.mdi.MyMacro &\n'
+        '  commands= &\n'
+        '     "vd ui warning_model_change", &\n'
+        '     "undo begin suppres=yes", &\n'
+        '     "undo end"\n'
+    )
+    stmts = parse(text)
+    outer = stmts[0]
+    assert outer.command_key == "macro create"
+    # Structural parse still captures the strings for diagnostics/value parsing.
+    assert len(outer.embedded_commands) == 3
+    schema = Schema.load()
+    assert is_executable_embedded_argument(
+        outer, outer.arguments[-1], schema
+    ) is False
+    assert iter_executable_embedded_commands(stmts, schema) == []
+    assert iter_executable_embedded_statements(stmts, schema) == []
+
+
+def test_remap_nested_embedded_command_maps_child_tokens_recursively():
+    """Recursive remap maps nested child tokens through the outer source map."""
+    from adams_cmd_lsp.parser import _remap_embedded_statement
+
+    inner_text = 'interface push_button modify commands="vd ui warning_model_change mode=fast"'
+    inner_statements = parse(inner_text)
+    inner_stmt = inner_statements[0]
+    assert len(inner_stmt.embedded_commands) == 1
+
+    # Simulate the nested command living at line 3, column 7 of the outer file.
+    outer_line, outer_col = 3, 7
+    outer_map = [(outer_line, outer_col + i) for i in range(len(inner_text))]
+    _remap_embedded_statement(inner_stmt, inner_text, outer_map)
+
+    nested = inner_stmt.embedded_commands[0]
+    quote_col = inner_text.index('"')
+    child = nested.statements[0]
+    assert child.command_key == "vd ui warning_model_change"
+    assert nested.source_start_line == outer_line
+    assert nested.source_start_column == outer_col + quote_col
+    assert nested.source_map[0] == (outer_line, outer_col + quote_col + 1)
+    assert child.command_key_tokens[0] == (
+        "vd", outer_line, outer_col + quote_col + 1
+    )
+    assert (child.arguments[0].name_line, child.arguments[0].name_column) == (
+        outer_line, outer_col + quote_col + 1 + len("vd ui warning_model_change ")
+    )

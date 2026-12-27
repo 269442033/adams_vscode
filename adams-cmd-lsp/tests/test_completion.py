@@ -1035,3 +1035,111 @@ class TestProductCommandCompletion:
 
     def test_lookup_macro_for_core_command_is_none(self):
         assert srv._lookup_macro_for_cmd("marker create", [], 0, "file:///t.cmd") is None
+
+
+def test_completion_macro_create_commands_strings_return_none(monkeypatch):
+    """Plain macro create commands= strings get no embedded command completions."""
+    macro = _make_macro("vd ui warning_model_change")
+    srv._macro_registry = _make_registry(macro)
+    srv._schema = Schema.load()
+    text = (
+        'macro create macro=.mdi.MyMacro &\n'
+        '  commands= &\n'
+        '     "vd ui warn"\n'
+    )
+    doc = type("Doc", (), {"source": text})()
+    ws = type("Ws", (), {"get_text_document": staticmethod(lambda u: doc)})()
+    monkeypatch.setattr(srv, "server", type("S", (), {"workspace": ws})())
+    line = 2
+    character = text.splitlines()[line].index("warn") + len("warn")
+    params = types.CompletionParams(
+        text_document=types.TextDocumentIdentifier(uri="file:///test.cmd"),
+        position=types.Position(line=line, character=character),
+        context=types.CompletionContext(
+            trigger_kind=types.CompletionTriggerKind.Invoked,
+            trigger_character=None,
+        ),
+    )
+    assert srv.completion(params) is None
+
+
+class TestEmbeddedCompletionSourceMapRange:
+    """Completion TextEdits inside commands= must map through source_map."""
+
+    def _setup(self, monkeypatch, text):
+        self.text = text
+        self.macro = _make_macro(
+            "vd ui warning_model_change", mode="list(fast,slow)"
+        )
+        srv._macro_registry = _make_registry(self.macro)
+        srv._schema = Schema.load()
+        doc = type("Doc", (), {"source": text})()
+        ws = type("Ws", (), {"get_text_document": staticmethod(lambda u: doc)})()
+        monkeypatch.setattr(srv, "server", type("S", (), {"workspace": ws})())
+
+    def _complete(self, line, character):
+        params = types.CompletionParams(
+            text_document=types.TextDocumentIdentifier(uri="file:///test.cmd"),
+            position=types.Position(line=line, character=character),
+            context=types.CompletionContext(
+                trigger_kind=types.CompletionTriggerKind.Invoked,
+                trigger_character=None,
+            ),
+        )
+        return srv.completion(params)
+
+    def test_command_completion_preserves_quotes(self, monkeypatch):
+        text = (
+            'interface push_button modify commands = "!",  &\n'
+            '    "vd ui warn"\n'
+        )
+        self._setup(monkeypatch, text)
+        line_text = text.splitlines()[1]
+        character = line_text.index("warn") + len("warn")
+        result = self._complete(1, character)
+        assert result is not None
+        item = next(i for i in result.items if i.label == "vd ui warning_model_change")
+        rng = item.text_edit.range
+        # Start at inner "vd" (column 5), NOT opening quote (column 4) or col 0.
+        assert (rng.start.line, rng.start.character) == (1, 5)
+        assert (rng.end.line, rng.end.character) == (1, character)
+        assert item.text_edit.new_text == "vd ui warning_model_change"
+        # Applying the edit leaves the surrounding quotes intact.
+        updated = line_text[:rng.start.character] + item.text_edit.new_text + line_text[rng.end.character:]
+        assert updated == '    "vd ui warning_model_change"'
+
+    def test_argument_name_completion_range_maps_to_original_columns(self, monkeypatch):
+        text = (
+            'interface push_button modify commands = "!",  &\n'
+            '    "vd ui warning_model_change mo"\n'
+        )
+        self._setup(monkeypatch, text)
+        line_text = text.splitlines()[1]
+        character = line_text.rindex("mo") + len("mo")
+        result = self._complete(1, character)
+        assert result is not None
+        item = next(i for i in result.items if i.label == "mode")
+        rng = item.text_edit.range
+        assert (rng.start.line, rng.start.character) == (1, 32)
+        assert (rng.end.line, rng.end.character) == (1, 34)
+        assert item.text_edit.new_text == "mode="
+        updated = line_text[:rng.start.character] + item.text_edit.new_text + line_text[rng.end.character:]
+        assert updated == '    "vd ui warning_model_change mode="'
+
+    def test_argument_value_completion_range_inside_quotes(self, monkeypatch):
+        text = (
+            'interface push_button modify commands = "!",  &\n'
+            '    "vd ui warning_model_change mode="\n'
+        )
+        self._setup(monkeypatch, text)
+        line_text = text.splitlines()[1]
+        character = line_text.index("mode=") + len("mode=")
+        result = self._complete(1, character)
+        assert result is not None
+        item = next(i for i in result.items if i.label == "fast")
+        rng = item.text_edit.range
+        assert (rng.start.line, rng.start.character) == (1, 37)
+        assert (rng.end.line, rng.end.character) == (1, 37)
+        assert item.text_edit.new_text == "fast"
+        updated = line_text[:rng.start.character] + item.text_edit.new_text + line_text[rng.end.character:]
+        assert updated == '    "vd ui warning_model_change mode=fast"'

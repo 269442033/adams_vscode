@@ -638,6 +638,18 @@ suite("cmd_hover_provider — quoted command hover", () => {
         assert.ok(result instanceof vscode.Hover);
         assert.ok(hover_text(result).includes("marker create"));
     });
+
+    test("does not provide command hover inside macro create commands strings", () => {
+        const provider = cmd_hover_provider(new Map(), VIEW_COMMANDS, COMMAND_DOCS, null);
+        const lines = [
+            'macro create macro=.mdi.MyMacro &',
+            '  commands= &',
+            '     "marker create marker_name=.model.m1"',
+        ];
+        const doc = makeDocument(lines, "marker");
+        const result = provider.provideHover(doc, new vscode.Position(2, 8), null);
+        assert.strictEqual(result, undefined);
+    });
 });
 
 

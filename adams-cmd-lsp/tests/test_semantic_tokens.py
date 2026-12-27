@@ -578,3 +578,119 @@ def test_embedded_macro_command_lookup_and_argument_positions():
     assert ctx[0] == "value"
     assert ctx[1].name == "mode"
     assert ctx[2] == ""
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_compute_tokens_macro_create_commands_not_embedded_semantic_tokens():
+    """macro create commands= strings must not produce embedded command tokens."""
+    registry = MacroRegistry()
+    registry.register(MacroDefinition(
+        command="vd ui warning_model_change",
+        parameters={},
+        source_file="/fake/ui.mac",
+        line=0,
+    ))
+    srv._macro_registry = registry
+    text = (
+        'macro create macro=.mdi.MyMacro &\n'
+        '  commands= &\n'
+        '     "vd ui warning_model_change", &\n'
+        '     "undo end"\n'
+    )
+    data = srv._compute_semantic_tokens(text, "file:///test.cmd")
+    tokens = _decode_semantic_tokens(data)
+    # No token may be emitted on the quoted string lines.
+    assert [t for t in tokens if t[0] >= 2] == []
+    # Only the outer macro/create keywords and commands argument remain.
+    keyword_starts = {(line, col) for line, col, _len, tt in tokens
+                      if tt == srv._TOKEN_TYPE_KEYWORD}
+    assert (0, 0) in keyword_starts and (0, 6) in keyword_starts
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_compute_tokens_full_push_button_sample_embedded_keywords():
+    """Full review sample highlights embedded commands and control-flow keywords."""
+    registry = MacroRegistry()
+    registry.register(MacroDefinition(
+        command="vd ui warning_model_change",
+        parameters={},
+        source_file="/fake/ui.mac",
+        line=0,
+    ))
+    registry.register(MacroDefinition(
+        command="gui_upd_assytestrig_omenu",
+        parameters={},
+        source_file="/fake/expr.mac",
+        line=0,
+    ))
+    srv._macro_registry = registry
+    text = (
+        'interface push_button modify push_button = .vd.full_vehicle.b_switch commands = "!",  &\n'
+        '    "vd tool check_exist assembly=\'$o_vehicle\'", &\n'
+        '    "vd ui warning_model_change", &\n'
+        '    "acar files assembly switch assembly=$o_vehicle testrig=.__MDI_SPMM_TESTRIG silent=yes alert=no ", &\n'
+        '    "if condition=(!gui_upd_assytestrig_omenu(.vd.full_vehicle.o_vehicle, \'__MDI_SDI_TESTRIG\'))", &\n'
+        '    "end", &\n'
+        '    "if condition=(!gui_upd_assytestrig_omenu(.vd.full_vehicle.tc_main.c_spmm.o_vehicle_kc, \'__MDI_SPMM_TESTRIG\'))", &\n'
+        '    "interface option execute option=.vd.full_vehicle.tc_main.c_spmm.o_vehicle_kc", &\n'
+        '    "end"\n'
+    )
+    data = srv._compute_semantic_tokens(text, "file:///test.cmd")
+    tokens = _decode_semantic_tokens(data)
+    keyword_starts = {(line, col) for line, col, _len, tt in tokens
+                      if tt == srv._TOKEN_TYPE_KEYWORD}
+    # "vd" of the registered macro at line 2 starts at column 5 (after quote).
+    assert (2, 5) in keyword_starts
+    # "acar" at line 3 is a real embedded product command keyword.
+    assert (3, 5) in keyword_starts
+    # Expression macros inside both "if condition=(...)" strings are scanned.
+    assert (4, 20) in keyword_starts
+    assert (6, 20) in keyword_starts
+    # Placeholder "!" line has no embedded keyword token beyond the outer
+    # interface command key/arguments on line 0.
+    assert not any(line == 0 and col in (69, 70, 71) for line, col in keyword_starts)
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_expression_macro_token_in_ordinary_command_argument():
+    """Expression macros are scanned outside control-flow statements too."""
+    registry = MacroRegistry()
+    registry.register(MacroDefinition(
+        command="gui_upd_assytestrig_omenu",
+        parameters={},
+        source_file="/fake/expr.mac",
+        line=0,
+    ))
+    srv._macro_registry = registry
+    text = "vd ui warning_model_change mode=(!gui_upd_assytestrig_omenu(.x))\n"
+    data = srv._compute_semantic_tokens(text, "file:///test.cmd")
+    tokens = _decode_semantic_tokens(data)
+    col = text.index("gui_upd_assytestrig_omenu")
+    assert (0, col, len("gui_upd_assytestrig_omenu"), srv._TOKEN_TYPE_KEYWORD) in tokens
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_expression_macro_token_ignores_escaped_quote_literal():
+    """Escaped \\' inside a literal must not suppress a later expression macro."""
+    registry = MacroRegistry()
+    registry.register(MacroDefinition(
+        command="gui_upd_assytestrig_omenu",
+        parameters={},
+        source_file="/fake/expr.mac",
+        line=0,
+    ))
+    srv._macro_registry = registry
+    text = (
+        "interface push_button modify commands = &\n"
+        "    \"if condition=(name='it\\'s', other=!gui_upd_assytestrig_omenu(.x))\", &\n"
+        "    \"end\"\n"
+    )
+    data = srv._compute_semantic_tokens(text, "file:///test.cmd")
+    tokens = _decode_semantic_tokens(data)
+    line_text = text.splitlines()[1]
+    col = line_text.index("gui_upd_assytestrig_omenu")
+    assert (1, col, len("gui_upd_assytestrig_omenu"), srv._TOKEN_TYPE_KEYWORD) in tokens

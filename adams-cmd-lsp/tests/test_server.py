@@ -5700,3 +5700,115 @@ def test_product_macro_def_cache_is_per_schema():
     assert set(srv._product_macro_def("foo bar").parameters) == {"x"}
     srv._schema = b
     assert set(srv._product_macro_def("foo bar").parameters) == {"y"}
+
+
+def test_hover_macro_create_commands_strings_return_none(monkeypatch):
+    """Strings inside macro create commands= must not get embedded command hover."""
+    from adams_cmd_lsp.macros import MacroRegistry, MacroDefinition
+    reg = MacroRegistry()
+    reg.register(MacroDefinition(
+        command="vd ui warning_model_change",
+        parameters={},
+        source_file="/fake/ui.mac",
+        line=0,
+        description="Should not appear for macro create strings",
+    ))
+    uri = "file:///test.cmd"
+    text = (
+        'macro create macro=.mdi.MyMacro &\n'
+        '  commands= &\n'
+        '     "vd ui warning_model_change", &\n'
+        '     "undo end"\n'
+    )
+    monkeypatch.setattr(srv, "server", _make_mock_doc(text, uri))
+    srv._schema = Schema.load()
+    srv._macro_registry = reg
+    # Cursor on "ui" inside the plain string array element.
+    params = types.HoverParams(
+        text_document=types.TextDocumentIdentifier(uri=uri),
+        position=types.Position(line=2, character=10),
+    )
+    assert srv.hover(params) is None
+
+
+def test_hover_embedded_command_and_argument_have_own_docs(monkeypatch):
+    """Hover inside commands= shows only the inner command/argument docs."""
+    from adams_cmd_lsp.macros import MacroRegistry, MacroDefinition, MacroParameter
+    reg = MacroRegistry()
+    reg.register(MacroDefinition(
+        command="vd ui warning_model_change",
+        parameters={
+            "mode": MacroParameter(name="mode", type_str="string", docstring="The mode"),
+        },
+        source_file="/fake/ui.mac",
+        line=0,
+        description="UI warning only",
+    ))
+    uri = "file:///test.cmd"
+    text = (
+        'interface push_button modify commands = "!", &\n'
+        '    "vd ui warning_model_change mode=fast", &\n'
+        '    "end"\n'
+    )
+    monkeypatch.setattr(srv, "server", _make_mock_doc(text, uri))
+    srv._schema = Schema.load()
+    srv._macro_registry = reg
+    line_text = text.splitlines()[1]
+
+    # Embedded command hover uses its own macro docs, not outer interface docs.
+    cmd_pos = line_text.index("vd") + 1
+    result = srv.hover(types.HoverParams(
+        text_document=types.TextDocumentIdentifier(uri=uri),
+        position=types.Position(line=1, character=cmd_pos),
+    ))
+    assert result is not None
+    assert "# vd ui warning_model_change" in result.contents.value
+    assert "UI warning only" in result.contents.value
+    assert "push_button" not in result.contents.value
+
+    # Embedded argument hover highlights the bare argument name, not quotes.
+    arg_pos = line_text.rindex("mode") + 1
+    arg_result = srv.hover(types.HoverParams(
+        text_document=types.TextDocumentIdentifier(uri=uri),
+        position=types.Position(line=1, character=arg_pos),
+    ))
+    assert arg_result is not None
+    assert "`mode`" in arg_result.contents.value
+    assert "The mode" in arg_result.contents.value
+    assert arg_result.range.start.line == 1
+    assert arg_result.range.start.character == line_text.rindex("mode")
+    assert arg_result.range.end.character == line_text.rindex("mode") + len("mode")
+
+
+def test_expression_macro_hover_handles_escaped_single_quote():
+    """Escaped \\' in an earlier literal must not hide a later expression macro."""
+    from adams_cmd_lsp.macros import MacroRegistry, MacroDefinition
+    reg = MacroRegistry()
+    reg.register(MacroDefinition(
+        command="gui_upd_assytestrig_omenu",
+        parameters={},
+        source_file="/fake/expr.mac",
+        line=0,
+        description="Update testrig",
+    ))
+    srv._macro_registry = reg
+    text = (
+        'interface push_button modify commands = &\n'
+        '    "if condition=(name=\'it\\\'s\', other=!gui_upd_assytestrig_omenu(.x))", &\n'
+        '    "end"\n'
+    )
+    line_text = text.splitlines()[1]
+    cursor = line_text.index("gui_upd_assytestrig_omenu") + 3
+    result = srv._expression_macro_hover(text, 1, cursor)
+    assert result is not None
+    origin, key, _macro, span = result
+    assert origin == "registry"
+    assert key == "gui_upd_assytestrig_omenu"
+    assert span == (
+        1,
+        line_text.index("gui_upd_assytestrig_omenu"),
+        line_text.index("gui_upd_assytestrig_omenu") + len("gui_upd_assytestrig_omenu"),
+    )
+    # A token truly inside a single-quoted literal still returns None.
+    literal_text = 'if condition=(name=\'!gui_upd_assytestrig_omenu(.x)\')\n'
+    assert srv._expression_macro_hover(literal_text, 0, 20) is None

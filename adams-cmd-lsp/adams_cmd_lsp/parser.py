@@ -681,6 +681,36 @@ def _map_chunk_position(
     return source_map[offset]
 
 
+def _remap_nested_embedded_command(
+    embedded: EmbeddedCommand,
+    chunk_text: str,
+    source_map: List[Tuple[int, int]],
+) -> None:
+    """Recursively map nested embedded commands into original document coords.
+
+    ``embedded`` was produced while parsing *chunk_text*, so all of its
+    coordinates (including its source_map entries and child statements) are in
+    chunk_text space.  Map them through the outer source_map exactly once.
+    """
+    embedded.source_start_line, embedded.source_start_column = _map_chunk_position(
+        chunk_text, source_map,
+        embedded.source_start_line, embedded.source_start_column,
+    )
+    embedded.source_end_line, embedded.source_end_column = _map_chunk_position(
+        chunk_text, source_map,
+        embedded.source_end_line, embedded.source_end_column,
+    )
+    embedded.source_map = [
+        _map_chunk_position(chunk_text, source_map, line, col)
+        for line, col in embedded.source_map
+    ]
+    # All coordinates in this subtree are already expressed in chunk_text
+    # space (parse() remapped each nested level into its parent chunk), so the
+    # remaining recursive mapping uses the same chunk_text/source_map pair.
+    for child in embedded.statements:
+        _remap_embedded_statement(child, chunk_text, source_map)
+
+
 def _remap_embedded_statement(
     stmt: Statement,
     chunk_text: str,
@@ -715,6 +745,11 @@ def _remap_embedded_statement(
         )
         arg.value_start_offset = -1
         arg.value_end_offset = -1
+
+    # If an inner command itself contains a commands= array, its nested
+    # EmbeddedCommand coordinates also need a second-level mapping.
+    for nested in stmt.embedded_commands:
+        _remap_nested_embedded_command(nested, chunk_text, source_map)
 
 
 def _append_chunk_char(
@@ -852,15 +887,62 @@ def _attach_embedded_commands(
             arg.embedded_commands.append(embedded)
 
 
+def is_executable_embedded_argument(stmt: Statement, arg: Optional[Argument], schema) -> bool:
+    """Whether *arg* is a schema-defined command-string array.
+
+    This is the single semantic gate used by Hover, Completion, Semantic
+    Tokens and Linter.  Structural parsing in ``_attach_embedded_commands``
+    is intentionally schema-agnostic; consumers must filter through this
+    function so ``macro create commands=`` remains a plain string array.
+
+    The schema marks command arrays with ``array: true`` on the ``commands``
+    argument (e.g. every ``interface push_button modify`` family).
+    """
+    if schema is None or arg is None or arg.name not in EMBEDDED_COMMAND_ARGS:
+        return False
+    # command_key can carry stray punctuation left over from quoted array
+    # continuations (e.g. a trailing comma), so keep only word tokens.
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", stmt.command_key or "")
+    if not tokens:
+        return False
+    try:
+        resolved, _ = schema.resolve_command_key(tokens)
+    except Exception:  # noqa: BLE001
+        return False
+    if resolved is None:
+        return False
+    # Macro definitions store their body as a string array but those strings
+    # are macro source lines, not commands executed at this statement.
+    if resolved == "macro create":
+        return False
+    try:
+        cmd = schema.get_command(resolved)
+    except Exception:  # noqa: BLE001
+        return False
+    if not cmd:
+        return False
+    arg_def = (cmd.get("args") or {}).get(arg.name)
+    return bool(arg_def and arg_def.get("array"))
+
+
 def find_embedded_statement_at(
     statements: List[Statement],
     line: int,
     character: Optional[int] = None,
+    schema=None,
 ) -> Optional[Tuple[EmbeddedCommand, Statement]]:
-    """Return the innermost embedded command statement covering a position."""
+    """Return the innermost embedded command statement covering a position.
+
+    When *schema* is provided, only executable command-array elements
+    (schema ``array: true`` on ``commands``/``dbl_commands``) are considered.
+    """
     found = None
     for parent in statements:
         for embedded in parent.embedded_commands:
+            if schema is not None and not is_executable_embedded_argument(
+                parent, embedded.parent_argument, schema
+            ):
+                continue
             if not (embedded.source_start_line <= line <= embedded.source_end_line):
                 continue
             if character is not None:
@@ -873,14 +955,42 @@ def find_embedded_statement_at(
                     continue
                 if child.line_start <= line <= child.line_end:
                     found = (embedded, child)
-                    nested = find_embedded_statement_at([child], line, character)
+                    nested = find_embedded_statement_at(
+                        [child], line, character, schema=schema
+                    )
                     if nested is not None:
                         return nested
     return found
 
 
+def iter_executable_embedded_commands(statements: List[Statement], schema) -> List[EmbeddedCommand]:
+    """Return executable embedded commands recursively, in source order."""
+    result: List[EmbeddedCommand] = []
+    for stmt in statements:
+        for embedded in stmt.embedded_commands:
+            if embedded.is_placeholder:
+                continue
+            if not is_executable_embedded_argument(stmt, embedded.parent_argument, schema):
+                continue
+            result.append(embedded)
+            result.extend(iter_executable_embedded_commands(embedded.statements, schema))
+    return result
+
+
+def iter_executable_embedded_statements(statements: List[Statement], schema) -> List[Statement]:
+    """Return all child Statements of executable embedded commands."""
+    result: List[Statement] = []
+    for embedded in iter_executable_embedded_commands(statements, schema):
+        result.extend(embedded.statements)
+    return result
+
+
 def iter_embedded_statements(statements: List[Statement]) -> List[Statement]:
-    """Return all embedded statements recursively, in source order."""
+    """Return all embedded statements recursively (schema-agnostic helper).
+
+    Prefer :func:`iter_executable_embedded_statements` in language features
+    so plain string arrays such as ``macro create commands=`` are excluded.
+    """
     result: List[Statement] = []
     for stmt in statements:
         for embedded in stmt.embedded_commands:

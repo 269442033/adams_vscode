@@ -203,6 +203,24 @@ function resolve_command_key(tokens, command_tree, commands) {
  * @param {Object|null} command_tree            command_schema.json "command_tree" (enables abbreviation)
  * @param {Object|null} schema_commands         command_schema.json "commands" (needed for leaf check)
  */
+/**
+ * Whether the quoted array element at position belongs to macro create commands=.
+ * Strings in that array are macro source lines, not executable commands.
+ */
+function is_inside_macro_create_commands(document, position) {
+    let start = position.line;
+    while (start > 0 && /&[ \t]*(!.*)?$/.test(document.lineAt(start - 1).text)) {
+        start--;
+    }
+    const parts = [];
+    for (let n = start; n <= position.line; n++) {
+        parts.push(document.lineAt(n).text.replace(/&[ \t]*(!.*)?$/, ""));
+    }
+    const statement_head = parts.join(" ");
+    return /^\s*mac\w*\s+crea\w*\b/i.test(statement_head)
+        && /\bcommands\s*=/i.test(statement_head);
+}
+
 function cmd_hover_provider(
     view_functions,
     view_commands = {},
@@ -221,6 +239,12 @@ function cmd_hover_provider(
             // logical NOT such as `!gui_upd_assytestrig_omenu(...)` is not
             // treated as the start of a comment.
             const raw_line = document.lineAt(position.line).text;
+            // Strings inside macro create commands= are plain strings, not
+            // commands; never attach command/function hover to them.
+            if (unwrap_quoted_segment(strip_comment_and_outer_continuation(raw_line)) !== null
+                && is_inside_macro_create_commands(document, position)) {
+                return undefined;
+            }
             const comment_pos = find_comment_start(raw_line);
             if (comment_pos < raw_line.length && range.start.character >= comment_pos) {
                 return undefined;

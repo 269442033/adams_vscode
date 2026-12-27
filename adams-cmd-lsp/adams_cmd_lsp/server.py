@@ -34,6 +34,7 @@ from .parser import (
     _extract_command_key,
     find_embedded_statement_at,
     iter_embedded_statements,
+    iter_executable_embedded_statements,
 )
 from .schema import Schema
 from .diagnostics import Severity
@@ -1098,6 +1099,21 @@ def _quoted_command_fallback(text: str, line: int, character: int):
     return ("registry", matched_key, macro_def, span)
 
 
+def _is_inside_single_quoted(raw: str, index: int) -> bool:
+    """Escape-aware check whether *index* lies inside a single-quoted literal."""
+    in_single = False
+    i = 0
+    while i < index:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < index:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = not in_single
+        i += 1
+    return in_single
+
+
 def _expression_macro_hover(text: str, line: int, character: int):
     """Hover for a workspace macro call inside an Adams expression.
 
@@ -1117,8 +1133,9 @@ def _expression_macro_hover(text: str, line: int, character: int):
             idx -= 1
         else:
             return None
-    # Do not resolve identifiers inside single-quoted string literals.
-    if raw[:idx].count("'") % 2 == 1:
+    # Do not resolve identifiers inside single-quoted string literals
+    # (escape-aware, e.g. \' inside a literal does not close the string).
+    if _is_inside_single_quoted(raw, idx):
         return None
     start = idx
     while start > 0 and (raw[start - 1].isalnum() or raw[start - 1] == "_"):
@@ -1177,7 +1194,14 @@ def _get_command_key_at_position(text: str, line: int, uri: str, character: Opti
     except Exception:  # noqa: BLE001
         return None
 
-    embedded_hit = find_embedded_statement_at(statements, line, character)
+    raw_embedded_hit = find_embedded_statement_at(statements, line, character)
+    embedded_hit = find_embedded_statement_at(
+        statements, line, character, schema=_schema
+    )
+    # Cursor is inside a non-executable string array (e.g. macro create
+    # commands=).  Its strings must not be treated as live command context.
+    if raw_embedded_hit is not None and embedded_hit is None:
+        return None
     stmt = embedded_hit[1] if embedded_hit is not None else None
     if stmt is None:
         for s in statements:
@@ -1806,19 +1830,26 @@ def hover(params: types.HoverParams):
     except Exception:  # noqa: BLE001
         return None
 
-    result = _get_command_key_at_position(text, line, uri, character)
-    embedded_hit = None
     try:
         statements = _parse_cmd(text)
     except Exception:  # noqa: BLE001
         statements = []
-    embedded_hit = find_embedded_statement_at(statements, line, character)
+    raw_embedded_hit = find_embedded_statement_at(statements, line, character)
+    embedded_hit = find_embedded_statement_at(
+        statements, line, character, schema=_schema
+    )
+    # Inside a plain string array (macro create commands=) suppress both
+    # command lookup and expression/quoted-command fallbacks.
+    if raw_embedded_hit is not None and embedded_hit is None:
+        return None
+
+    result = _get_command_key_at_position(text, line, uri, character)
     if result is None:
         result = _expression_macro_hover(text, line, character)
     # The quoted-line fallback assumes consecutive quoted lines are one
     # command.  That is false for commands= arrays, where each element is a
     # separate command, so never use that fallback inside an embedded command.
-    if result is None and embedded_hit is None:
+    if result is None and embedded_hit is None and raw_embedded_hit is None:
         result = _quoted_command_fallback(text, line, character)
     if result is None:
         return None
@@ -1984,6 +2015,64 @@ def _lookup_macro_for_cmd(command_key: str, statements: list, stmt_line_start: i
     return None
 
 
+def _embedded_inner_end(embedded, line: int, character: int) -> int:
+    """Map an original cursor position to the end offset inside embedded.text."""
+    inner_end = 0
+    for idx, (map_line, map_col) in enumerate(embedded.source_map):
+        if (map_line, map_col) < (line, character):
+            inner_end = idx + 1
+        else:
+            break
+    return inner_end
+
+
+def _completion_replace_range(text: str, line: int, character: int, kind: str, prefix: str):
+    """Return the TextEdit range for a completion, mapped to source coordinates.
+
+    Inside quoted command arrays the completion text is the dequoted inner
+    command.  Replacing from the physical line's first non-space column would
+    overwrite the opening quote, so map the inner offset back through the
+    embedded command's source_map.
+    """
+    try:
+        statements = _parse_cmd(text)
+    except Exception:  # noqa: BLE001
+        statements = []
+    embedded_hit = find_embedded_statement_at(
+        statements, line, character, schema=_schema
+    )
+    if embedded_hit is not None:
+        embedded = embedded_hit[0]
+        if kind == "command":
+            if embedded.source_map:
+                start_line, start_col = embedded.source_map[0]
+            else:
+                start_line, start_col = line, character
+        else:
+            inner_end = _embedded_inner_end(embedded, line, character)
+            start_inner = max(0, inner_end - len(prefix))
+            if 0 <= start_inner < len(embedded.source_map):
+                start_line, start_col = embedded.source_map[start_inner]
+            else:
+                start_line, start_col = line, character
+        return types.Range(
+            start=types.Position(line=start_line, character=start_col),
+            end=types.Position(line=line, character=character),
+        )
+
+    lines = text.splitlines()
+    line_text = lines[line] if 0 <= line < len(lines) else ""
+    leading_ws = len(line_text) - len(line_text.lstrip())
+    if kind == "command":
+        replace_start = leading_ws
+    else:
+        replace_start = character - len(prefix)
+    return types.Range(
+        start=types.Position(line=line, character=replace_start),
+        end=types.Position(line=line, character=character),
+    )
+
+
 def _get_completion_context(text: str, line: int, character: int, uri: str):
     """Determine the completion context at the cursor position.
 
@@ -2016,20 +2105,21 @@ def _get_completion_context(text: str, line: int, character: int, uri: str):
     except Exception:  # noqa: BLE001
         return None
 
-    # Find the statement that spans the cursor line.  Inside a commands=
-    # array, use the embedded command and its unwrapped text instead of the
-    # enclosing interface push_button statement.
-    embedded_hit = find_embedded_statement_at(statements, line, character)
+    # Find the statement that spans the cursor line.  Inside an executable
+    # commands= array, use the embedded command and its unwrapped text instead
+    # of the enclosing interface statement.  Plain string arrays such as
+    # macro create commands= do not enter embedded completion context.
+    raw_embedded_hit = find_embedded_statement_at(statements, line, character)
+    embedded_hit = find_embedded_statement_at(
+        statements, line, character, schema=_schema
+    )
+    if raw_embedded_hit is not None and embedded_hit is None:
+        return None
     stmt = None
     if embedded_hit is not None:
         embedded, stmt = embedded_hit
         # Cut the unwrapped logical command at the cursor's inner position.
-        inner_end = 0
-        for idx, (map_line, map_col) in enumerate(embedded.source_map):
-            if (map_line, map_col) < (line, character):
-                inner_end = idx + 1
-            else:
-                break
+        inner_end = _embedded_inner_end(embedded, line, character)
         text_to_cursor = embedded.text[:inner_end]
         line_text = embedded.text
     else:
@@ -2290,10 +2380,6 @@ def completion(params: types.CompletionParams):
     if ctx is None:
         return None
 
-    lines = text.splitlines()
-    line_text = lines[line] if 0 <= line < len(lines) else ""
-    leading_ws = len(line_text) - len(line_text.lstrip())
-
     kind = ctx[0]
     items = []
 
@@ -2306,11 +2392,9 @@ def completion(params: types.CompletionParams):
         if raw_prefix[-1:].isspace() and prefix:
             prefix += " "
 
-        # Replace range: from start of typed text on this line to cursor
-        replace_range = types.Range(
-            start=types.Position(line=line, character=leading_ws),
-            end=types.Position(line=line, character=character),
-        )
+        # Replace range: from start of typed text on this line (or the start
+        # of the inner quoted command) to the cursor.
+        replace_range = _completion_replace_range(text, line, character, kind, "")
 
         seen: set = set()
 
@@ -2372,12 +2456,9 @@ def completion(params: types.CompletionParams):
     elif kind == "argument":
         _, macro_def, used_args, prefix = ctx
 
-        # Replace range: from start of the partial arg name to cursor
-        replace_start = character - len(prefix)
-        replace_range = types.Range(
-            start=types.Position(line=line, character=replace_start),
-            end=types.Position(line=line, character=character),
-        )
+        # Replace range: from start of the partial arg name to cursor,
+        # mapped through the embedded source_map when inside a quoted array.
+        replace_range = _completion_replace_range(text, line, character, kind, prefix)
 
         params_dict = macro_def.parameters if macro_def is not None else {}
         for param_name, param in params_dict.items():
@@ -2407,12 +2488,9 @@ def completion(params: types.CompletionParams):
     elif kind == "value":
         _, param, prefix = ctx
 
-        # Replace range: from start of partial value to cursor
-        replace_start = character - len(prefix)
-        replace_range = types.Range(
-            start=types.Position(line=line, character=replace_start),
-            end=types.Position(line=line, character=character),
-        )
+        # Replace range: from start of partial value to cursor,
+        # mapped through the embedded source_map when inside a quoted array.
+        replace_range = _completion_replace_range(text, line, character, kind, prefix)
 
         if param is not None and isinstance(param, MacroParameter):
             values = _parse_list_type_values(param.type_str or "")
@@ -2719,7 +2797,9 @@ def _compute_semantic_tokens(text, uri):
 
     # Include statements parsed from commands= string arrays.  Their
     # coordinates have already been remapped to the original document.
-    all_statements = list(statements) + iter_embedded_statements(statements)
+    all_statements = list(statements) + iter_executable_embedded_statements(
+        statements, _schema
+    )
 
     # Resolve built-in command abbreviations so that
     # extract_macros_from_statements can recognise "mac cre" → "macro create"
@@ -2797,16 +2877,21 @@ def _compute_semantic_tokens(text, uri):
         for arg in stmt.arguments:
             raw_tokens.append((arg.name_line, arg.name_column, len(arg.name), _TOKEN_TYPE_PARAMETER))
 
-    # Expression-level macro calls: control-flow statements such as
-    #   "if condition=(!gui_upd_assytestrig_omenu(...))"
-    # are skipped by the command loop above, but workspace macros inside
-    # their expressions still need semantic tokens (and hover).
+    # Expression-level macro calls such as
+    #   if condition=(!gui_upd_assytestrig_omenu(...))
+    # appear inside any statement's argument value or control-flow expression,
+    # not just control-flow lines.  Scan every physical line covered by the
+    # parsed statements for !identifier calls outside single-quoted literals.
     if _macro_registry is not None:
         ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+        scanned_lines = set()
         for stmt in all_statements:
-            if not stmt.is_control_flow:
+            if stmt.is_comment or stmt.is_blank:
                 continue
             for line_no in range(stmt.line_start, min(stmt.line_end, len(lines) - 1) + 1):
+                if line_no in scanned_lines:
+                    continue
+                scanned_lines.add(line_no)
                 raw_line = lines[line_no]
                 comment_at = _find_comment_start(raw_line)
                 in_single_quote = False
@@ -2814,16 +2899,16 @@ def _compute_semantic_tokens(text, uri):
                 pos = 0
                 while pos < limit:
                     ch = raw_line[pos]
+                    if ch == "\\" and pos + 1 < limit:
+                        pos += 2
+                        continue
                     if ch == "'":
                         in_single_quote = not in_single_quote
                         pos += 1
                         continue
-                    if not in_single_quote:
-                        m = ident_re.match(raw_line, pos)
+                    if not in_single_quote and ch == "!":
+                        m = ident_re.match(raw_line, pos + 1)
                         if m:
-                            if m.start() > 0 and raw_line[m.start() - 1] == '.':
-                                pos = m.end()
-                                continue
                             token = m.group(0).lower()
                             macro_def = _macro_registry.lookup_command(token)
                             if macro_def is None and inline_macros:

@@ -96,6 +96,13 @@ function cmd_completion_provider(
                 ? quoted_prefix
                 : raw_line_text.substr(0, position.character);
 
+            // Strings inside macro create commands= are macro source lines,
+            // not executable commands, so do not offer command/function
+            // completions inside those quoted array elements.
+            if (quoted_prefix !== null && is_inside_macro_create_commands(document, position)) {
+                return [];
+            }
+
             // Comment and macro parameter-definition lines (starting with !) are
             // handled by the LSP server — return nothing here to avoid incorrect
             // function completions (e.g. !$param:t=m shouldn't show mod/mode).
@@ -330,6 +337,27 @@ function get_quoted_element_prefix(raw_line, character) {
     if (!quoted) return null;
     const offset = Math.max(0, Math.min(character - quoted.innerStart, quoted.inner.length));
     return quoted.inner.slice(0, offset);
+}
+
+/**
+ * Whether the quoted array element at position belongs to macro create commands=.
+ * Walks back across & continuation lines to the start of the logical statement.
+ * @param {object} document
+ * @param {object} position
+ * @returns {boolean}
+ */
+function is_inside_macro_create_commands(document, position) {
+    let start = position.line;
+    while (start > 0 && /&[ \t]*(!.*)?$/.test(document.lineAt(start - 1).text)) {
+        start--;
+    }
+    const parts = [];
+    for (let n = start; n <= position.line; n++) {
+        parts.push(document.lineAt(n).text.replace(/&[ \t]*(!.*)?$/, ""));
+    }
+    const statement_head = parts.join(" ");
+    return /^\s*mac\w*\s+crea\w*\b/i.test(statement_head)
+        && /\bcommands\s*=/i.test(statement_head);
 }
 
 /**

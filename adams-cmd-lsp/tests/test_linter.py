@@ -134,3 +134,23 @@ def test_lint_macro_create_commands_not_treated_as_executed_commands():
     )
     e001 = [d for d in lint_text(text, show_macro_hint=False) if d.code == 'E001']
     assert e001 == [], [d.message for d in e001]
+
+
+def test_lint_macro_create_commands_never_checked_as_embedded_commands():
+    """Plain string arrays in macro create commands= are not executable commands."""
+    text = (
+        'macro create macro=.mdi.MyMacro &\n'
+        '  commands= &\n'
+        '     "vd ui warning_model_change", &\n'
+        '     "totally_unknown_xyz arg=1", &\n'
+        '     "undo end"\n'
+    )
+    diags = lint_text(text, show_macro_hint=False)
+    e001 = [d for d in diags if d.code == "E001"]
+    # Only the outer macro create is checked; none of the array strings are.
+    assert not any("totally_unknown_xyz" in d.message for d in e001), [
+        d.message for d in e001
+    ]
+    assert not any("vd ui warning_model_change" in d.message for d in e001), [
+        d.message for d in e001
+    ]

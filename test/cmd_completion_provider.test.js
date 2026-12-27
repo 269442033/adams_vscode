@@ -1025,4 +1025,23 @@ suite("cmd_completion_provider — quoted command chunks", () => {
         assert.ok(labels.includes("model_name="), `Expected model_name= in ${labels}`);
         assert.ok(labels.includes("type="), `Expected type= in ${labels}`);
     });
+
+    test("offers no completions inside macro create commands strings", () => {
+        const provider = cmd_completion_provider(
+            new Map([["undo_test", "doc"]]),
+            { "undo end": ["arg"], "undo_test": ["arg"] },
+        );
+        const lines = [
+            'macro create macro=.mdi.MyMacro &',
+            '  commands= &',
+            '     "undo "',
+            '     "undo end"',
+        ];
+        const line = lines[2];
+        const opening_quote = line.indexOf('"');
+        const char = line.indexOf('"', opening_quote + 1);
+        const doc = makeDocument("", lines);
+        const completions = provider.provideCompletionItems(doc, new vscode.Position(2, char), null, {});
+        assert.deepEqual(completions, []);
+    });
 });

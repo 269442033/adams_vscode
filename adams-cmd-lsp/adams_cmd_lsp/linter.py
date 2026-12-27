@@ -1,6 +1,9 @@
 """Linter orchestrator for Adams CMD files."""
 
-from .parser import parse, _is_comment_only, _is_continuation, _strip_comment
+from .parser import (
+    parse, _is_comment_only, _is_continuation, _strip_comment,
+    is_executable_embedded_argument, iter_executable_embedded_statements,
+)
 from .schema import Schema
 from .symbols import build_symbol_table
 from .rules import ALL_RULES
@@ -11,40 +14,13 @@ _SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
 
 
 def _is_executable_command_array(stmt, arg, schema):
-    """Whether an outer argument's string array contains Adams commands.
-
-    Schema-driven (``array: true`` on the argument), so it covers every
-    ``interface ... commands=`` family without hard-coding command names,
-    while ``macro create commands=`` remains a plain string array.
-    """
-    if arg is None or arg.name not in ("commands", "dbl_commands"):
-        return False
-    tokens = stmt.command_key.split() if stmt.command_key else []
-    if not tokens:
-        return False
-    resolved, _ = schema.resolve_command_key(tokens)
-    if resolved is None:
-        return False
-    cmd = schema.get_command(resolved)
-    if not cmd:
-        return False
-    arg_def = (cmd.get("args") or {}).get(arg.name)
-    return bool(arg_def and arg_def.get("array"))
+    """Backward-compatible wrapper around the shared parser schema gate."""
+    return is_executable_embedded_argument(stmt, arg, schema)
 
 
 def _collect_embedded_statements(statements, schema):
     """Return embedded statements that should be linted as real commands."""
-    extra = []
-    for stmt in statements:
-        for embedded in getattr(stmt, "embedded_commands", []):
-            if embedded.is_placeholder:
-                continue
-            if not _is_executable_command_array(stmt, embedded.parent_argument, schema):
-                continue
-            for child in embedded.statements:
-                extra.append(child)
-                extra.extend(_collect_embedded_statements([child], schema))
-    return extra
+    return iter_executable_embedded_statements(statements, schema)
 
 
 def lint_text(text, schema=None, min_severity=None, macro_registry=None, show_macro_hint=True,

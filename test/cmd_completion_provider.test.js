@@ -1026,6 +1026,44 @@ suite("cmd_completion_provider — quoted command chunks", () => {
         assert.ok(labels.includes("type="), `Expected type= in ${labels}`);
     });
 
+    test("offers command keyword completions at start of a later quoted array element", () => {
+        const provider = cmd_completion_provider(
+            new Map(),
+            { "model create": ["model_name"], "model delete": [] },
+        );
+        const lines = [
+            'interface push_button modify commands = "!", &',
+            '    "model cre"',
+        ];
+        const line = lines[1];
+        const opening_quote = line.indexOf('"');
+        const char = line.indexOf('"', opening_quote + 1);
+        const doc = makeDocument("", lines);
+        const completions = provider.provideCompletionItems(doc, new vscode.Position(1, char), null, {});
+        const labels = completions.map((c) => c.label);
+        assert.ok(labels.includes("create "), `Expected create  in ${labels}`);
+    });
+
+    test("suppresses command keyword completions when inner & joins array elements", () => {
+        const provider = cmd_completion_provider(
+            new Map(),
+            { "model create": ["model_name"], "model delete": [] },
+        );
+        const lines = [
+            'interface push_button modify commands = "!", &',
+            '    "model &", &',
+            '    "cre"',
+        ];
+        const line = lines[2];
+        const opening_quote = line.indexOf('"');
+        const char = line.indexOf('"', opening_quote + 1);
+        const doc = makeDocument("", lines);
+        const completions = provider.provideCompletionItems(doc, new vscode.Position(2, char), null, {});
+        const labels = completions.map((c) => c.label);
+        assert.ok(!labels.includes("create "), `Did not expect create  in ${labels}`);
+        assert.ok(!labels.includes("delete "), `Did not expect delete  in ${labels}`);
+    });
+
     test("offers no completions inside macro create commands strings", () => {
         const provider = cmd_completion_provider(
             new Map([["undo_test", "doc"]]),

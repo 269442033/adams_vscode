@@ -162,9 +162,22 @@ function cmd_completion_provider(
                 }
             }
 
-            // Commands — only suggest on the first (non-continuation) line
-            const on_continuation =
-                position.line > 0 && /&[ \t]*(!.*)?$/.test(document.lineAt(position.line - 1).text);
+            // Commands — only suggest on the first (non-continuation) line.
+            // A quoted commands= array element is an independent command even
+            // when the previous physical line ends with '&' (the outer array
+            // continuation).  Inside quoted elements, only an inner trailing
+            // '&' on the previous quoted element means the same command spans
+            // multiple array elements.
+            let on_continuation;
+            if (parse_quoted_line(raw_line_text) !== null) {
+                const prev_quoted = position.line > 0
+                    ? parse_quoted_line(document.lineAt(position.line - 1).text)
+                    : null;
+                on_continuation = !!(prev_quoted && prev_quoted.inner.trimEnd().endsWith("&"));
+            } else {
+                on_continuation =
+                    position.line > 0 && /&[ \t]*(!.*)?$/.test(document.lineAt(position.line - 1).text);
+            }
 
             // Suppress function completions when typing an argument name for a known command
             // (not a value after '='). Applies on both first and continuation lines.

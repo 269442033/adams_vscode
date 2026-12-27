@@ -5,6 +5,8 @@ Ported from src/cmd_completion_provider.ts.js with extensions for
 full-file parsing (line/column tracking, argument extraction, etc.).
 """
 
+from __future__ import annotations
+
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -15,13 +17,38 @@ from typing import List, Optional, Tuple
 # ---------------------------------------------------------------------------
 
 @dataclass
+class EmbeddedCommand:
+    """One logical command embedded in a ``commands=`` string array.
+
+    ``source_map`` maps every character in ``text`` back to its original
+    (line, column) in the document.  Child ``statements`` already carry those
+    original coordinates, so hover/completion/linter can use them directly.
+    """
+    text: str
+    source_start_line: int
+    source_start_column: int
+    source_end_line: int
+    source_end_column: int
+    source_map: List[Tuple[int, int]] = field(default_factory=list)
+    statements: List[Statement] = field(default_factory=list)
+    parent_statement: Optional[Statement] = None
+    parent_argument: Optional[Argument] = None
+    array_index: int = 0
+    element_indices: List[int] = field(default_factory=list)
+    is_placeholder: bool = False
+
+
+@dataclass
 class Argument:
     name: str         # e.g. "marker_name"
     value: str        # raw text value, not interpreted
     name_line: int    # 0-based line of the argument name token
     name_column: int  # 0-based column of the argument name token
     value_line: int   # 0-based line of the value start
-    value_column: int  # 0-based column of the value start
+    value_column: int # 0-based column of the value start
+    value_start_offset: int = -1
+    value_end_offset: int = -1
+    embedded_commands: List[EmbeddedCommand] = field(default_factory=list)
 
 
 @dataclass
@@ -38,6 +65,13 @@ class Statement:
     is_control_flow: bool = False
     control_flow_keyword: Optional[str] = None
     is_property_assignment: bool = False
+    embedded_commands: List[EmbeddedCommand] = field(default_factory=list)
+
+
+# Arguments whose string values are themselves Adams commands.
+# Kept as configuration so more command families can be enabled without
+# hard-coding a single command (e.g. interface push_button / option_menu).
+EMBEDDED_COMMAND_ARGS = frozenset({"commands", "dbl_commands"})
 
 
 # Control-flow keywords (first word only triggers control-flow detection)
@@ -589,6 +623,8 @@ def _extract_arguments(
             name_column=name_col,
             value_line=val_line,
             value_column=val_col,
+            value_start_offset=value_start,
+            value_end_offset=value_end,
         ))
         i = value_end if value_end > i else i + 1
 
@@ -610,6 +646,249 @@ def command_key_end_column(stmt) -> int:
         return col + len(text)
     start = stmt.command_key_tokens[0][2] if stmt.command_key_tokens else 0
     return start + len(stmt.command_key)
+
+
+# ---------------------------------------------------------------------------
+# Embedded command arrays (commands= / dbl_commands=)
+# ---------------------------------------------------------------------------
+
+_QUOTED_ELEMENT_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+
+
+def _chunk_offset(chunk_text: str, line: int, column: int) -> int:
+    """Convert a (line, column) inside a chunk string to a character offset."""
+    if line <= 0:
+        return max(0, column)
+    lines = chunk_text.splitlines(keepends=True)
+    if line >= len(lines):
+        return max(0, len(chunk_text) - 1)
+    return sum(len(x) for x in lines[:line]) + max(0, column)
+
+
+def _map_chunk_position(
+    chunk_text: str,
+    source_map: List[Tuple[int, int]],
+    line: int,
+    column: int,
+) -> Tuple[int, int]:
+    if not source_map:
+        return (0, max(0, column))
+    offset = _chunk_offset(chunk_text, line, column)
+    if offset < 0:
+        offset = 0
+    if offset >= len(source_map):
+        return source_map[-1]
+    return source_map[offset]
+
+
+def _remap_embedded_statement(
+    stmt: Statement,
+    chunk_text: str,
+    source_map: List[Tuple[int, int]],
+) -> None:
+    """Rewrite a Statement parsed from a chunk into original document coords."""
+    chunk_lines = chunk_text.splitlines() or [""]
+
+    new_start_line, _ = _map_chunk_position(chunk_text, source_map, stmt.line_start, 0)
+    end_line_len = len(chunk_lines[stmt.line_end]) if 0 <= stmt.line_end < len(chunk_lines) else 0
+    new_end_line, _ = _map_chunk_position(
+        chunk_text, source_map, stmt.line_end, max(0, end_line_len - 1)
+    )
+    stmt.line_start = new_start_line
+    stmt.line_end = new_end_line
+
+    stmt.command_key_tokens = [
+        (
+            token_text,
+            _map_chunk_position(chunk_text, source_map, token_line, token_col)[0],
+            _map_chunk_position(chunk_text, source_map, token_line, token_col)[1],
+        )
+        for token_text, token_line, token_col in stmt.command_key_tokens
+    ]
+
+    for arg in stmt.arguments:
+        arg.name_line, arg.name_column = _map_chunk_position(
+            chunk_text, source_map, arg.name_line, arg.name_column
+        )
+        arg.value_line, arg.value_column = _map_chunk_position(
+            chunk_text, source_map, arg.value_line, arg.value_column
+        )
+        arg.value_start_offset = -1
+        arg.value_end_offset = -1
+
+
+def _append_chunk_char(
+    chars: List[str],
+    maps: List[Tuple[int, int]],
+    text: str,
+    char_map: List[Tuple[int, int]],
+) -> None:
+    for ch, pos in zip(text, char_map):
+        chars.append(ch)
+        maps.append(pos)
+
+
+def _attach_embedded_commands(
+    stmt: Statement,
+    joined: str,
+    offsets: List[Tuple[int, int, int]],
+) -> None:
+    """Parse quoted command arrays in ``commands=`` / ``dbl_commands=`` args.
+
+    Example:
+        interface push_button modify ... commands = "!", &
+            "vd ui warning_model_change", &
+            "acar files assembly switch ..."
+    Each quoted element is independent unless its text ends with ``&``; such
+    elements are joined into one logical command before recursive parsing.
+    """
+    for arg in stmt.arguments:
+        if arg.name not in EMBEDDED_COMMAND_ARGS:
+            continue
+        start = arg.value_start_offset
+        end = arg.value_end_offset
+        if start < 0 or end < 0 or end > len(joined) or end > len(offsets):
+            continue
+        val_text = joined[start:end]
+        val_offsets = [(entry[1], entry[2]) for entry in offsets[start:end]]
+        if not val_text:
+            continue
+
+        elements = []
+        for match in _QUOTED_ELEMENT_RE.finditer(val_text):
+            raw = match.group(1)
+            raw_map = val_offsets[match.start(1):match.end(1)]
+            if len(raw_map) != len(raw):
+                # Defensive fallback: derive mapping from the element start.
+                base_line, base_col = val_offsets[min(match.start(), len(val_offsets) - 1)][0:2]
+                raw_map = [(base_line, base_col + k) for k in range(len(raw))]
+            left = len(raw) - len(raw.lstrip(' \t'))
+            right = len(raw.rstrip(' \t'))
+            text = raw[left:right]
+            cmap = raw_map[left:right]
+            quote_start = val_offsets[match.start()]
+            quote_end = val_offsets[min(match.end() - 1, len(val_offsets) - 1)]
+            elements.append({
+                'text': text,
+                'map': cmap,
+                'start_line': quote_start[0],
+                'start_col': quote_start[1],
+                'end_line': quote_end[0],
+                'end_col': quote_end[1] + 1,
+            })
+
+        if not elements:
+            continue
+
+        chunks = []  # list of (text, map, first_index, last_index, start_pos, end_pos)
+        cur_chars: List[str] = []
+        cur_map: List[Tuple[int, int]] = []
+        cur_first = 0
+        cur_last = 0
+        cur_start = None
+        cur_end = None
+
+        def flush():
+            nonlocal cur_chars, cur_map, cur_first, cur_last, cur_start, cur_end
+            if cur_chars:
+                chunks.append(("".join(cur_chars), list(cur_map), cur_first, cur_last, cur_start, cur_end))
+            cur_chars = []
+            cur_map = []
+            cur_start = None
+            cur_end = None
+
+        for idx, el in enumerate(elements):
+            raw_text = el['text']
+            body = raw_text.rstrip()
+            continues = body.endswith('&')
+            if continues:
+                body = body[:-1].rstrip()
+            char_map = el['map'][:len(body)]
+            if cur_chars and body:
+                # One separator space between joined elements; map it to the
+                # start of the following element so diagnostics stay valid.
+                cur_chars.append(' ')
+                cur_map.append((el['start_line'], el['start_col']))
+            if not cur_chars:
+                cur_first = idx
+                cur_start = (el['start_line'], el['start_col'])
+            _append_chunk_char(cur_chars, cur_map, body, char_map)
+            cur_last = idx
+            cur_end = (el['end_line'], el['end_col'])
+            if not continues:
+                flush()
+        flush()
+
+        for chunk_text, chunk_map, first_idx, last_idx, cstart, cend in chunks:
+            if not chunk_text:
+                continue
+            is_placeholder = chunk_text.strip() == "!"
+            child_statements: List[Statement] = []
+            if not is_placeholder:
+                try:
+                    child_statements = parse(chunk_text)
+                    for child in child_statements:
+                        _remap_embedded_statement(child, chunk_text, chunk_map)
+                except Exception:  # noqa: BLE001
+                    child_statements = []
+
+            start_line, start_col = cstart or (arg.value_line, arg.value_column)
+            end_line, end_col = cend or (start_line, start_col + len(chunk_text))
+            embedded = EmbeddedCommand(
+                text=chunk_text,
+                source_start_line=start_line,
+                source_start_column=start_col,
+                source_end_line=end_line,
+                source_end_column=end_col,
+                source_map=chunk_map,
+                statements=child_statements,
+                parent_statement=stmt,
+                parent_argument=arg,
+                array_index=first_idx,
+                element_indices=list(range(first_idx, last_idx + 1)),
+                is_placeholder=is_placeholder,
+            )
+            stmt.embedded_commands.append(embedded)
+            arg.embedded_commands.append(embedded)
+
+
+def find_embedded_statement_at(
+    statements: List[Statement],
+    line: int,
+    character: Optional[int] = None,
+) -> Optional[Tuple[EmbeddedCommand, Statement]]:
+    """Return the innermost embedded command statement covering a position."""
+    found = None
+    for parent in statements:
+        for embedded in parent.embedded_commands:
+            if not (embedded.source_start_line <= line <= embedded.source_end_line):
+                continue
+            if character is not None:
+                if line == embedded.source_start_line and character < embedded.source_start_column:
+                    continue
+                if line == embedded.source_end_line and character > embedded.source_end_column:
+                    continue
+            for child in embedded.statements:
+                if child.is_comment or child.is_blank:
+                    continue
+                if child.line_start <= line <= child.line_end:
+                    found = (embedded, child)
+                    nested = find_embedded_statement_at([child], line, character)
+                    if nested is not None:
+                        return nested
+    return found
+
+
+def iter_embedded_statements(statements: List[Statement]) -> List[Statement]:
+    """Return all embedded statements recursively, in source order."""
+    result: List[Statement] = []
+    for stmt in statements:
+        for embedded in stmt.embedded_commands:
+            if embedded.is_placeholder:
+                continue
+            result.extend(embedded.statements)
+            result.extend(iter_embedded_statements(embedded.statements))
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -705,7 +984,7 @@ def parse(text: str) -> List[Statement]:
         args = _extract_arguments(joined, offsets)
         cmd_tokens = _extract_command_key_tokens(joined, offsets)
 
-        statements.append(Statement(
+        stmt = Statement(
             command_key=cmd_key,
             resolved_command_key=None,  # filled in by rules.py rule_unknown_command
             arguments=args,
@@ -713,6 +992,10 @@ def parse(text: str) -> List[Statement]:
             line_start=line_start,
             line_end=line_end,
             raw_text=joined,
-        ))
+        )
+        # Parse command-string arrays such as interface push_button commands=
+        # so hover/completion/tokens/linter can work on the inner commands.
+        _attach_embedded_commands(stmt, joined, offsets)
+        statements.append(stmt)
 
     return statements

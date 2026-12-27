@@ -17,7 +17,7 @@ except ImportError:
 if _PYGLS_AVAILABLE:
     from adams_cmd_lsp import server as srv
     from adams_cmd_lsp.schema import Schema
-    from adams_cmd_lsp.macros import MacroRegistry, MacroDefinition
+    from adams_cmd_lsp.macros import MacroRegistry, MacroDefinition, MacroParameter
 
 
 # ---------------------------------------------------------------------------
@@ -445,3 +445,136 @@ def test_compute_tokens_quoted_workspace_macro_emits_tokens():
         (0, 4, 4, srv._TOKEN_TYPE_KEYWORD, 0),    # "wear"
         (1, 4, 4, srv._TOKEN_TYPE_PARAMETER, 0),  # "part"
     ]
+
+
+def _decode_semantic_tokens(data):
+    out = []
+    line = 0
+    col = 0
+    for i in range(0, len(data), 5):
+        dl, dc, length, token_type, mods = data[i:i + 5]
+        line += dl
+        col = dc if dl else col + dc
+        out.append((line, col, length, token_type))
+    return out
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_compute_tokens_embedded_command_array():
+    """Commands inside interface push_button commands= receive semantic tokens."""
+    registry = MacroRegistry()
+    registry.register(MacroDefinition(
+        command="vd ui warning_model_change",
+        parameters={},
+        source_file="/fake/ui.mac",
+        line=0,
+    ))
+    srv._macro_registry = registry
+
+    text = (
+        'interface push_button modify &\n'
+        '    push_button_name=.m.button &\n'
+        '    commands = "!", &\n'
+        '    "vd ui warning_model_change", &\n'
+        '    "acar files assembly switch assembly=$o_vehicle type=test", &\n'
+        '    "if condition=(!gui_upd_assytestrig_omenu(". &\n'
+    )
+    data = srv._compute_semantic_tokens(text, "file:///test.cmd")
+    tokens = _decode_semantic_tokens(data)
+    keyword_starts = {(line, col): length for line, col, length, tt in tokens
+                      if tt == srv._TOKEN_TYPE_KEYWORD}
+    # Embedded macro "vd ui warning_model_change" at line 3, inside quotes.
+    assert keyword_starts.get((3, 5)) == 2
+    assert keyword_starts.get((3, 8)) == 2
+    assert keyword_starts.get((3, 11)) == 20
+    # Embedded product command "acar files assembly switch" at line 4.
+    assert keyword_starts.get((4, 5)) == 4
+    assert keyword_starts.get((4, 25)) == 6
+    # Argument tokens for embedded command.
+    param_starts = {(line, col): length for line, col, length, tt in tokens
+                    if tt == srv._TOKEN_TYPE_PARAMETER}
+    assert param_starts.get((4, 32)) == 8  # assembly
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_expression_macro_hover_and_semantic_token():
+    """A macro call inside if condition=(!macro(...)) is resolved and tokenized."""
+    registry = MacroRegistry()
+    registry.register(MacroDefinition(
+        command="gui_upd_assytestrig_omenu",
+        parameters={},
+        source_file="/fake/rig.mac",
+        line=0,
+        description="Update the test rig menu",
+    ))
+    srv._macro_registry = registry
+    text = (
+        'interface push_button modify &\n'
+        '    commands = "!", &\n'
+        '    "if condition=(!gui_upd_assytestrig_omenu(", &\n'
+        '      ".vd.full_vehicle.o_vehicle,", &\n'
+        '      "\'__MDI_SDI_TESTRIG\'))", &\n'
+        '    "end"\n'
+    )
+    # Single-quoted element '__MDI_SDI_TESTRIG' is inside the same inner line?
+    # Use a simpler single-line if for exact hover/token columns.
+    text = 'interface push_button modify commands = "if condition=(!gui_upd_assytestrig_omenu(...))"\n'
+    line = 0
+    cursor = text.index("gui_upd_assytestrig_omenu") + 3
+    result = srv._expression_macro_hover(text, line, cursor)
+    assert result is not None
+    origin, key, macro_def, span = result
+    assert origin == "registry"
+    assert key == "gui_upd_assytestrig_omenu"
+    assert macro_def.description == "Update the test rig menu"
+    assert span == (0, text.index("gui_upd_assytestrig_omenu"), text.index("gui_upd_assytestrig_omenu") + 25)
+    data = srv._compute_semantic_tokens(text, "file:///test.cmd")
+    tokens = _decode_semantic_tokens(data)
+    assert (0, text.index("gui_upd_assytestrig_omenu"), 25, srv._TOKEN_TYPE_KEYWORD) in tokens
+
+
+@pytest.mark.skipif(not _PYGLS_AVAILABLE, reason="pygls / lsprotocol not installed")
+@pytest.mark.usefixtures("_setup_server")
+def test_embedded_macro_command_lookup_and_argument_positions():
+    """Hover lookup uses the embedded Statement, not the outer interface command."""
+    registry = MacroRegistry()
+    registry.register(MacroDefinition(
+        command="vd ui warning_model_change",
+        parameters={"mode": MacroParameter(name="mode")},
+        source_file="/fake/ui.mac",
+        line=0,
+    ))
+    srv._macro_registry = registry
+    text = (
+        'interface push_button modify commands = "!", &\n'
+        '    "vd ui warning_model_change mode=fast", &\n'
+        '    "end"\n'
+    )
+    result = srv._get_command_key_at_position(text, 1, "file:///test.cmd", 9)
+    assert result is not None
+    origin, key, _, span = result
+    assert origin == "registry"
+    assert key == "vd ui warning_model_change"
+    assert span == (1, 5, 7)  # vd token inside the opening quote
+
+    # Child argument coordinates point at the original source columns.
+    from adams_cmd_lsp.parser import parse, find_embedded_statement_at
+    stmts = parse(text)
+    embedded, child = find_embedded_statement_at(stmts, 1, 30)
+    assert child.command_key == "vd ui warning_model_change"
+    assert (child.arguments[0].name_line, child.arguments[0].name_column) == (1, 32)
+
+    # Completion inside the array gets the embedded command context.
+    completion_text = (
+        'interface push_button modify commands = "!", &\n'
+        '    "vd ui warning_model_change mode=", &\n'
+        '    "end"\n'
+    )
+    cursor = completion_text.splitlines()[1].index('mode=') + len('mode=')
+    ctx = srv._get_completion_context(completion_text, 1, cursor, "file:///test.cmd")
+    assert ctx is not None
+    assert ctx[0] == "value"
+    assert ctx[1].name == "mode"
+    assert ctx[2] == ""

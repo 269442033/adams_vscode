@@ -639,3 +639,38 @@ suite("cmd_hover_provider — quoted command hover", () => {
         assert.ok(hover_text(result).includes("marker create"));
     });
 });
+
+
+// ---------------------------------------------------------------------------
+// ! inside parentheses is logical NOT, not a comment
+// ---------------------------------------------------------------------------
+
+suite("cmd_hover_provider — logical NOT in expressions", () => {
+    test("does not treat ! inside parentheses as an inline comment", () => {
+        const view_functions = new Map([["abs", "**abs**(x)"]]);
+        const provider = cmd_hover_provider(view_functions, {}, new Map(), null);
+        const line = '    "if condition=(!abs(x))"';
+        const range = { start: { line: 0, character: line.indexOf("abs") } };
+        const doc = {
+            getWordRangeAtPosition: () => range,
+            getText: () => "abs",
+            lineAt: () => ({ text: line }),
+        };
+        const result = provider.provideHover(doc, pos0, null);
+        assert.ok(result instanceof vscode.Hover,
+            "hover after logical NOT should not be suppressed as a comment");
+    });
+
+    test("still suppresses hover on a real trailing ! comment", () => {
+        const view_functions = new Map([["abs", "**abs**(x)"]]);
+        const provider = cmd_hover_provider(view_functions, {}, new Map(), null);
+        const line = "var set variable_name=foo ! abs(x)";
+        const range = { start: { line: 0, character: line.indexOf("abs") } };
+        const doc = {
+            getWordRangeAtPosition: () => range,
+            getText: () => "abs",
+            lineAt: () => ({ text: line }),
+        };
+        assert.strictEqual(provider.provideHover(doc, pos0, null), undefined);
+    });
+});

@@ -32,6 +32,8 @@ from .parser import (
     _strip_continuation,
     _dequote_segment,
     _extract_command_key,
+    find_embedded_statement_at,
+    iter_embedded_statements,
 )
 from .schema import Schema
 from .diagnostics import Severity
@@ -1096,6 +1098,47 @@ def _quoted_command_fallback(text: str, line: int, character: int):
     return ("registry", matched_key, macro_def, span)
 
 
+def _expression_macro_hover(text: str, line: int, character: int):
+    """Hover for a workspace macro call inside an Adams expression.
+
+    Control-flow/expression arguments such as
+    ``if condition=(!gui_upd_assytestrig_omenu(...))`` are not regular
+    command statements, so they never reach normal command-key lookup.
+    """
+    lines = text.splitlines()
+    if not (0 <= line < len(lines)) or _macro_registry is None:
+        return None
+    raw = lines[line]
+    if not raw:
+        return None
+    idx = max(0, min(character, len(raw) - 1))
+    if not (raw[idx].isalnum() or raw[idx] == "_"):
+        if idx > 0 and (raw[idx - 1].isalnum() or raw[idx - 1] == "_"):
+            idx -= 1
+        else:
+            return None
+    # Do not resolve identifiers inside single-quoted string literals.
+    if raw[:idx].count("'") % 2 == 1:
+        return None
+    start = idx
+    while start > 0 and (raw[start - 1].isalnum() or raw[start - 1] == "_"):
+        start -= 1
+    end = idx + 1
+    while end < len(raw) and (raw[end].isalnum() or raw[end] == "_"):
+        end += 1
+    token = raw[start:end].lower()
+    if not token:
+        return None
+    macro_def = _macro_registry.lookup_command(token)
+    if macro_def is None:
+        found = _lookup_registry_command(token)
+        if found is not None:
+            token, macro_def = found
+    if macro_def is None:
+        return None
+    return ("registry", token, macro_def, (line, start, end))
+
+
 def _get_command_key_at_position(text: str, line: int, uri: str, character: Optional[int] = None):
     """Return (origin, command_key, macro_def_or_None, origin_range) for the command at *line*.
 
@@ -1127,19 +1170,22 @@ def _get_command_key_at_position(text: str, line: int, uri: str, character: Opti
             macro_def = _macro_registry.lookup_command(command_key) if _macro_registry else None
             return ("definition_site", command_key, macro_def, (line, col_start, col_end))
 
-    # Parse and find the statement at the cursor line
+    # Parse and find the statement at the cursor line.  Commands embedded in
+    # a commands= string array win over their enclosing outer statement.
     try:
         statements = _parse_cmd(text)
     except Exception:  # noqa: BLE001
         return None
 
-    stmt = None
-    for s in statements:
-        if s.is_comment or s.is_blank:
-            continue
-        if s.line_start <= line <= s.line_end:
-            stmt = s
-            break
+    embedded_hit = find_embedded_statement_at(statements, line, character)
+    stmt = embedded_hit[1] if embedded_hit is not None else None
+    if stmt is None:
+        for s in statements:
+            if s.is_comment or s.is_blank:
+                continue
+            if s.line_start <= line <= s.line_end:
+                stmt = s
+                break
     if stmt is None:
         return None
 
@@ -1147,9 +1193,17 @@ def _get_command_key_at_position(text: str, line: int, uri: str, character: Opti
     if not tokens:
         return None
 
-    first_line = lines[stmt.line_start] if 0 <= stmt.line_start < len(lines) else ""
-    leading = len(first_line) - len(first_line.lstrip())
-    origin_range = (stmt.line_start, leading, command_key_end_column(stmt))
+    if embedded_hit is not None and stmt.command_key_tokens:
+        first_text, first_line_no, first_col = stmt.command_key_tokens[0]
+        origin_range = (
+            first_line_no,
+            first_col,
+            first_col + len(first_text),
+        )
+    else:
+        first_line = lines[stmt.line_start] if 0 <= stmt.line_start < len(lines) else ""
+        leading = len(first_line) - len(first_line.lstrip())
+        origin_range = (stmt.line_start, leading, command_key_end_column(stmt))
 
     # A core built-in is not a macro.  A product command is: report the
     # workspace macro behind it when there is one, else the schema view.
@@ -1753,7 +1807,18 @@ def hover(params: types.HoverParams):
         return None
 
     result = _get_command_key_at_position(text, line, uri, character)
+    embedded_hit = None
+    try:
+        statements = _parse_cmd(text)
+    except Exception:  # noqa: BLE001
+        statements = []
+    embedded_hit = find_embedded_statement_at(statements, line, character)
     if result is None:
+        result = _expression_macro_hover(text, line, character)
+    # The quoted-line fallback assumes consecutive quoted lines are one
+    # command.  That is false for commands= arrays, where each element is a
+    # separate command, so never use that fallback inside an embedded command.
+    if result is None and embedded_hit is None:
         result = _quoted_command_fallback(text, line, character)
     if result is None:
         return None
@@ -1764,16 +1829,16 @@ def hover(params: types.HoverParams):
 
     src_line, src_col_start, src_col_end = origin_range
 
-    try:
-        statements = _parse_cmd(text)
-    except Exception:  # noqa: BLE001
-        statements = []
-    stmt = next(
-        (s for s in statements
-         if not s.is_comment and not s.is_blank
-         and s.line_start <= line <= s.line_end),
-        None,
-    )
+    stmt = None
+    if embedded_hit is not None:
+        stmt = embedded_hit[1]
+    else:
+        stmt = next(
+            (s for s in statements
+             if not s.is_comment and not s.is_blank
+             and s.line_start <= line <= s.line_end),
+            None,
+        )
 
     # --- Invocation-site argument hover ---
     # Check whether the cursor sits on an argument name in the statement.
@@ -1951,16 +2016,30 @@ def _get_completion_context(text: str, line: int, character: int, uri: str):
     except Exception:  # noqa: BLE001
         return None
 
-    # Find the statement that spans the cursor line
+    # Find the statement that spans the cursor line.  Inside a commands=
+    # array, use the embedded command and its unwrapped text instead of the
+    # enclosing interface push_button statement.
+    embedded_hit = find_embedded_statement_at(statements, line, character)
     stmt = None
-    for s in statements:
-        if s.is_comment or s.is_blank:
-            continue
-        if s.line_start <= line <= s.line_end:
-            stmt = s
-            break
-
-    text_to_cursor = line_text[:character]
+    if embedded_hit is not None:
+        embedded, stmt = embedded_hit
+        # Cut the unwrapped logical command at the cursor's inner position.
+        inner_end = 0
+        for idx, (map_line, map_col) in enumerate(embedded.source_map):
+            if (map_line, map_col) < (line, character):
+                inner_end = idx + 1
+            else:
+                break
+        text_to_cursor = embedded.text[:inner_end]
+        line_text = embedded.text
+    else:
+        for s in statements:
+            if s.is_comment or s.is_blank:
+                continue
+            if s.line_start <= line <= s.line_end:
+                stmt = s
+                break
+        text_to_cursor = line_text[:character]
 
     # --- 1. Value completion: line ends with  argname=  or  argname=partial ---
     value_m = re.search(r'(\w+)\s*=\s*(\w*)$', text_to_cursor)
@@ -2638,9 +2717,13 @@ def _compute_semantic_tokens(text, uri):
     except Exception:  # noqa: BLE001
         return []
 
+    # Include statements parsed from commands= string arrays.  Their
+    # coordinates have already been remapped to the original document.
+    all_statements = list(statements) + iter_embedded_statements(statements)
+
     # Resolve built-in command abbreviations so that
     # extract_macros_from_statements can recognise "mac cre" → "macro create"
-    for stmt in statements:
+    for stmt in all_statements:
         if stmt.is_comment or stmt.is_blank or stmt.is_control_flow:
             continue
         if not stmt.command_key or stmt.resolved_command_key:
@@ -2655,8 +2738,9 @@ def _compute_semantic_tokens(text, uri):
 
     # Collect raw tokens as (line, col, length, type_index)
     raw_tokens = []
+    lines = text.splitlines()
 
-    for stmt in statements:
+    for stmt in all_statements:
         if stmt.is_comment or stmt.is_blank or stmt.is_control_flow or stmt.is_property_assignment:
             continue
         if not stmt.command_key:
@@ -2695,7 +2779,7 @@ def _compute_semantic_tokens(text, uri):
             if inline_macros is None:
                 path = _uri_to_path(uri)
                 inline_macros = extract_macros_from_statements(
-                    statements, _schema, source_file=path,
+                    all_statements, _schema, source_file=path,
                 )
             for idef in inline_macros:
                 if idef.command == normalised_key:
@@ -2713,10 +2797,58 @@ def _compute_semantic_tokens(text, uri):
         for arg in stmt.arguments:
             raw_tokens.append((arg.name_line, arg.name_column, len(arg.name), _TOKEN_TYPE_PARAMETER))
 
+    # Expression-level macro calls: control-flow statements such as
+    #   "if condition=(!gui_upd_assytestrig_omenu(...))"
+    # are skipped by the command loop above, but workspace macros inside
+    # their expressions still need semantic tokens (and hover).
+    if _macro_registry is not None:
+        ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+        for stmt in all_statements:
+            if not stmt.is_control_flow:
+                continue
+            for line_no in range(stmt.line_start, min(stmt.line_end, len(lines) - 1) + 1):
+                raw_line = lines[line_no]
+                comment_at = _find_comment_start(raw_line)
+                in_single_quote = False
+                limit = min(len(raw_line), comment_at)
+                pos = 0
+                while pos < limit:
+                    ch = raw_line[pos]
+                    if ch == "'":
+                        in_single_quote = not in_single_quote
+                        pos += 1
+                        continue
+                    if not in_single_quote:
+                        m = ident_re.match(raw_line, pos)
+                        if m:
+                            if m.start() > 0 and raw_line[m.start() - 1] == '.':
+                                pos = m.end()
+                                continue
+                            token = m.group(0).lower()
+                            macro_def = _macro_registry.lookup_command(token)
+                            if macro_def is None and inline_macros:
+                                macro_def = next(
+                                    (d for d in inline_macros if d.command == token), None
+                                )
+                            if macro_def is not None:
+                                raw_tokens.append((line_no, m.start(), len(m.group(0)), _TOKEN_TYPE_KEYWORD))
+                            pos = m.end()
+                            continue
+                    pos += 1
+
     if not raw_tokens:
         return []
 
-    # Sort by (line, col) and encode as delta format
+    # Deduplicate identical positions and sort by (line, col) before encoding.
+    seen_positions = set()
+    deduped = []
+    for token in sorted(raw_tokens, key=lambda t: (t[0], t[1], -t[2])):
+        key = (token[0], token[1], token[2])
+        if key in seen_positions:
+            continue
+        seen_positions.add(key)
+        deduped.append(token)
+    raw_tokens = deduped
     raw_tokens.sort(key=lambda t: (t[0], t[1]))
     data = []
     prev_line = 0

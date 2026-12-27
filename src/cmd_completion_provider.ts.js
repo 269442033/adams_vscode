@@ -90,7 +90,11 @@ function cmd_completion_provider(
             let completions = [];
             const range = document.getWordRangeAtPosition(position);
             const word = document.getText(range).toLowerCase();
-            const current_line = document.lineAt(position).text.substr(0, position.character);
+            const raw_line_text = document.lineAt(position).text;
+            const quoted_prefix = get_quoted_element_prefix(raw_line_text, position.character);
+            const current_line = quoted_prefix !== null
+                ? quoted_prefix
+                : raw_line_text.substr(0, position.character);
 
             // Comment and macro parameter-definition lines (starting with !) are
             // handled by the LSP server — return nothing here to avoid incorrect
@@ -303,14 +307,62 @@ function cmd_completion_provider(
 exports.cmd_completion_provider = cmd_completion_provider;
 
 /**
+ * Match one physical line wrapped as a double-quoted command chunk, e.g.
+ *     "vd ui warning_model_change", &
+ * Returns { inner, innerStart } or null.  This is the array-element syntax
+ * used by interface push_button commands= as well as independent quoted
+ * command blocks.
+ * @param {string} raw
+ * @returns {{inner: string, innerStart: number}|null}
+ */
+function parse_quoted_line(raw) {
+    const m = raw.match(/^([ \t]*)"((?:\\.|[^"\\])*)"[ \t]*,?[ \t]*&?[ \t]*$/);
+    if (!m) return null;
+    return { inner: m[2], innerStart: m[1].length + 1 };
+}
+
+/**
+ * Prefix of the unwrapped text inside the current quoted chunk, mapped from
+ * the document cursor column.  Returns null when the line is not quoted.
+ */
+function get_quoted_element_prefix(raw_line, character) {
+    const quoted = parse_quoted_line(raw_line);
+    if (!quoted) return null;
+    const offset = Math.max(0, Math.min(character - quoted.innerStart, quoted.inner.length));
+    return quoted.inner.slice(0, offset);
+}
+
+/**
  * Walks backward through & continuation lines to reconstruct the full command text
  * up to (but not including) the position of the cursor.
+ * Handles quoted command chunks: inside a command-string array each quoted
+ * element is its own command unless its inner text ends with '&'.
  * @param {object} document
  * @param {object} position
  * @returns {string}
  */
 function get_full_command_context(document, position) {
-    const current_text = document.lineAt(position).text.substr(0, position.character);
+    const raw_current = document.lineAt(position).text;
+    const quoted_current = parse_quoted_line(raw_current);
+    if (quoted_current) {
+        const offset = Math.max(
+            0,
+            Math.min(position.character - quoted_current.innerStart, quoted_current.inner.length),
+        );
+        const parts = [quoted_current.inner.slice(0, offset).replace(/&[ \t]*$/, "").trimEnd()];
+        let line_no = position.line - 1;
+        while (line_no >= 0) {
+            const prev_raw = document.lineAt(line_no).text;
+            const prev_quoted = parse_quoted_line(prev_raw);
+            if (!prev_quoted || !prev_quoted.inner.trimEnd().endsWith("&")) break;
+            const prev_inner = prev_quoted.inner.trim().replace(/&$/, "").trimEnd();
+            parts.unshift(prev_inner);
+            line_no--;
+        }
+        return parts.join(" ").trimStart();
+    }
+
+    const current_text = raw_current.substr(0, position.character);
     const parts = [current_text];
     let line_no = position.line - 1;
 

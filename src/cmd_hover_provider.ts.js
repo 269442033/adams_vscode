@@ -5,10 +5,50 @@ const { strip_argument_pairs } = require("./cmd_completion_provider.ts.js");
 // followed by a comma left over after removing the outer continuation '&'.
 const QUOTED_SEGMENT_RE = /^([ \t]*)(")((?:\\.|[^"\\])*)(")[ \t]*,?[ \t]*$/;
 
+/**
+ * Return the index of the first real Adams comment `!`, or line.length.
+ * `!` inside parentheses is logical NOT (or `!=`), never a comment, and
+ * quotes/escapes are respected — matching parser.py::_find_comment_start.
+ * @param {string} line
+ * @returns {number}
+ */
+function find_comment_start(line) {
+    let in_double = false;
+    let in_single = false;
+    let paren_depth = 0;
+    let i = 0;
+    while (i < line.length) {
+        const ch = line[i];
+        if (ch === "\\" && i + 1 < line.length) {
+            const next_ch = line[i + 1];
+            if ((in_double && next_ch === '"') || (in_single && next_ch === "'")) {
+                i += 2;
+                continue;
+            }
+        }
+        if (ch === '"' && !in_single) {
+            in_double = !in_double;
+        } else if (ch === "'" && !in_double) {
+            in_single = !in_single;
+        } else if (!in_double && !in_single) {
+            if (ch === "(") {
+                paren_depth++;
+            } else if (ch === ")" && paren_depth > 0) {
+                paren_depth--;
+            } else if (ch === "!" && paren_depth === 0) {
+                return i;
+            }
+        }
+        i++;
+    }
+    return line.length;
+}
+
 /** Strip an inline Adams ! comment and a trailing outer continuation '&'. */
 function strip_comment_and_outer_continuation(text) {
+    const comment_start = find_comment_start(text);
     return text
-        .replace(/\s*!.*$/, "")
+        .slice(0, comment_start)
         .replace(/&[ \t]*$/, "")
         .trimEnd();
 }
@@ -177,9 +217,12 @@ function cmd_hover_provider(
             if (!range) return undefined;
 
             // If the cursor is inside an inline Adams ! comment, no hover.
+            // Use the same paren/quote-aware rule as the Python parser so a
+            // logical NOT such as `!gui_upd_assytestrig_omenu(...)` is not
+            // treated as the start of a comment.
             const raw_line = document.lineAt(position.line).text;
-            const comment_pos = raw_line.indexOf("!");
-            if (comment_pos !== -1 && range.start.character >= comment_pos) {
+            const comment_pos = find_comment_start(raw_line);
+            if (comment_pos < raw_line.length && range.start.character >= comment_pos) {
                 return undefined;
             }
 

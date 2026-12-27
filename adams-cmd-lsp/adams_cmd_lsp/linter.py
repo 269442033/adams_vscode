@@ -10,6 +10,43 @@ from .diagnostics import Diagnostic, Severity
 _SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
 
 
+def _is_executable_command_array(stmt, arg, schema):
+    """Whether an outer argument's string array contains Adams commands.
+
+    Schema-driven (``array: true`` on the argument), so it covers every
+    ``interface ... commands=`` family without hard-coding command names,
+    while ``macro create commands=`` remains a plain string array.
+    """
+    if arg is None or arg.name not in ("commands", "dbl_commands"):
+        return False
+    tokens = stmt.command_key.split() if stmt.command_key else []
+    if not tokens:
+        return False
+    resolved, _ = schema.resolve_command_key(tokens)
+    if resolved is None:
+        return False
+    cmd = schema.get_command(resolved)
+    if not cmd:
+        return False
+    arg_def = (cmd.get("args") or {}).get(arg.name)
+    return bool(arg_def and arg_def.get("array"))
+
+
+def _collect_embedded_statements(statements, schema):
+    """Return embedded statements that should be linted as real commands."""
+    extra = []
+    for stmt in statements:
+        for embedded in getattr(stmt, "embedded_commands", []):
+            if embedded.is_placeholder:
+                continue
+            if not _is_executable_command_array(stmt, embedded.parent_argument, schema):
+                continue
+            for child in embedded.statements:
+                extra.append(child)
+                extra.extend(_collect_embedded_statements([child], schema))
+    return extra
+
+
 def lint_text(text, schema=None, min_severity=None, macro_registry=None, show_macro_hint=True,
               ude_registry=None):
     """Lint a CMD text string and return sorted diagnostics.
@@ -29,14 +66,18 @@ def lint_text(text, schema=None, min_severity=None, macro_registry=None, show_ma
     """
     schema = schema or Schema.load()
     statements = parse(text)
+    # commands= strings inside interface push_button/option_menu/etc. are real
+    # Adams scripts; append their inner statements (with remapped source
+    # positions) so E001/E002 and other command rules cover them too.
+    lint_statements = list(statements) + _collect_embedded_statements(statements, schema)
     symbols = build_symbol_table(
-        statements, schema, macro_registry=macro_registry, show_macro_hint=show_macro_hint,
+        lint_statements, schema, macro_registry=macro_registry, show_macro_hint=show_macro_hint,
         ude_registry=ude_registry,
     )
 
     diagnostics = []
     for rule in ALL_RULES:
-        diagnostics.extend(rule(statements, schema, symbols))
+        diagnostics.extend(rule(lint_statements, schema, symbols))
 
     # W103 — dangling '&' at end of file.
     # If the last non-blank, non-comment physical line ends with a continuation

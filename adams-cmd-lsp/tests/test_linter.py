@@ -104,3 +104,33 @@ def test_lint_test_cmd_has_e101():
     text = path.read_text(encoding="utf-8", errors="replace")
     diags = lint_text(text)
     assert "E101" in _codes(diags), "Expected E101 in test.cmd"
+
+
+def test_lint_interface_push_button_commands_array():
+    """Unknown commands inside interface push_button commands= are linted as E001."""
+    text = (
+        'interface push_button modify &\n'
+        '    push_button_name=.m.button &\n'
+        '    commands = "!", &\n'
+        '    "vd ui unknow_command", &\n'
+        '    "if condition=(!gui_upd_assytestrig_omenu(...))", &\n'
+        '    "end"\n'
+    )
+    diags = lint_text(text, show_macro_hint=False)
+    e001 = [d for d in diags if d.code == 'E001']
+    assert any('vd ui unknow_command' in d.message for d in e001), [d.message for d in diags]
+    assert (e001[0].line, e001[0].column) == (3, 5)
+    # "!" is a special placeholder, never reported as an unknown command.
+    assert not any("'!'" in d.message for d in diags)
+
+
+def test_lint_macro_create_commands_not_treated_as_executed_commands():
+    """macro create commands= string array must not trigger E001 for undo lines."""
+    text = (
+        'macro create macro=.mdi.MyMacro &\n'
+        '  commands= &\n'
+        '     "undo begin suppres=yes", &\n'
+        '     "undo end"\n'
+    )
+    e001 = [d for d in lint_text(text, show_macro_hint=False) if d.code == 'E001']
+    assert e001 == [], [d.message for d in e001]

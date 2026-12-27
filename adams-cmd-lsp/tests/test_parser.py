@@ -937,3 +937,79 @@ def test_parse_quoted_command_starts_new_statement_after_unquoted_continuation()
     assert real[1].line_start == 1
     assert real[1].line_end == 3
     assert [a.name for a in real[1].arguments] == ['assembly', 'wheel_roll_radius']
+
+
+def test_parse_interface_push_button_commands_array():
+    """commands= string arrays inside interface push_button become embedded statements."""
+    text = (
+        'interface push_button modify &\n'
+        '    push_button_name=.m.button &\n'
+        '    commands = "!", &\n'
+        '    "vd tool check_exist assembly=\'$o_vehicle\'", &\n'
+        '    "vd ui warning_model_change", &\n'
+        '    "acar files assembly switch assembly=$o_vehicle type=test", &\n'
+        '    "if condition=(!gui_upd_assytestrig_omenu( &", &\n'
+        '      ".vd.full_vehicle.o_vehicle, &", &\n'
+        '      "\'__MDI_SDI_TESTRIG\'))", &\n'
+        '    "end"\n'
+    )
+    stmts = parse(text)
+    real = [s for s in stmts if not s.is_blank and not s.is_comment]
+    assert len(real) == 1
+    outer = real[0]
+    assert outer.command_key == 'interface push_button modify'
+    assert len(outer.embedded_commands) == 6
+    embedded = outer.embedded_commands
+    assert embedded[0].is_placeholder is True
+    assert embedded[0].statements == []
+    assert [e.text for e in embedded[1:]] == [
+        "vd tool check_exist assembly='$o_vehicle'",
+        'vd ui warning_model_change',
+        'acar files assembly switch assembly=$o_vehicle type=test',
+        'if condition=(!gui_upd_assytestrig_omenu( .vd.full_vehicle.o_vehicle, \'__MDI_SDI_TESTRIG\'))',
+        'end',
+    ]
+    assert embedded[1].statements[0].command_key == 'vd tool check_exist'
+    assert embedded[1].statements[0].command_key_tokens == [
+        ('vd', 3, 5), ('tool', 3, 8), ('check_exist', 3, 13),
+    ]
+    acar = embedded[3].statements[0]
+    assert acar.command_key == 'acar files assembly switch'
+    assert acar.command_key_tokens[0] == ('acar', 5, 5)
+    assert (acar.arguments[0].name_line, acar.arguments[0].name_column) == (5, 32)
+    # Multiline array elements map the control-flow statement back to original lines.
+    if_stmt = embedded[4].statements[0]
+    assert if_stmt.is_control_flow and if_stmt.control_flow_keyword == 'if'
+    assert (if_stmt.line_start, if_stmt.line_end) == (6, 8)
+    assert embedded[5].statements[0].command_key == 'end'
+
+
+def test_parse_commands_array_joins_inner_ampersand_elements():
+    """An element whose inner text ends with & joins the next array element."""
+    text = (
+        'interface push_button modify commands = &\n'
+        '    "vd ui first &", &\n'
+        '    "more_arg=1", &\n'
+        '    "vd ui second"\n'
+    )
+    outer = parse(text)[0]
+    assert len(outer.embedded_commands) == 2
+    assert outer.embedded_commands[0].text == 'vd ui first more_arg=1'
+    assert outer.embedded_commands[0].element_indices == [0, 1]
+    assert outer.embedded_commands[1].text == 'vd ui second'
+    assert outer.embedded_commands[1].element_indices == [2]
+
+
+def test_parse_macro_create_commands_stays_plain_string_array_but_not_placeholder_lost():
+    """macro create commands= remains one outer statement (embedded parsing is schema-gated in linter)."""
+    text = (
+        'macro create macro=.mdi.MyMacro &\n'
+        '  commands= &\n'
+        '     "undo begin suppres=yes" , &\n'
+        '     "undo end"\n'
+    )
+    outer = [s for s in parse(text) if not s.is_blank and not s.is_comment][0]
+    assert outer.command_key == 'macro create'
+    cmd_arg = next(a for a in outer.arguments if a.name == 'commands')
+    assert '"undo end"' in cmd_arg.value
+    assert len(outer.embedded_commands) == 2

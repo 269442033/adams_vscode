@@ -999,3 +999,30 @@ suite("cmd_completion_provider", () => {
         );
     });
 });
+
+
+// ---------------------------------------------------------------------------
+// Quoted command arrays (interface ... commands=)
+// ---------------------------------------------------------------------------
+
+suite("cmd_completion_provider — quoted command chunks", () => {
+    test("completes arguments inside a quoted array element without merging other elements", () => {
+        const provider = cmd_completion_provider(
+            new Map(),
+            { "model create": ["model_name", "type"] },
+        );
+        const lines = [
+            'interface push_button modify commands = "!", &',
+            '    "model create ", &',
+            '    "end"',
+        ];
+        const line = lines[1];
+        const opening_quote = line.indexOf('"');
+        const char = line.indexOf('"', opening_quote + 1); // cursor before the closing quote
+        const doc = makeDocument("", lines);
+        const completions = provider.provideCompletionItems(doc, new vscode.Position(1, char), null, {});
+        const labels = completions.map((c) => c.label);
+        assert.ok(labels.includes("model_name="), `Expected model_name= in ${labels}`);
+        assert.ok(labels.includes("type="), `Expected type= in ${labels}`);
+    });
+});

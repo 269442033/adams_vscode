@@ -154,3 +154,36 @@ def test_lint_macro_create_commands_never_checked_as_embedded_commands():
     assert not any("vd ui warning_model_change" in d.message for d in e001), [
         d.message for d in e001
     ]
+
+
+def test_lint_concatenated_quoted_variable_argument_keeps_command_key():
+    """Concatenated quotes must not merge arguments into an Unknown command key."""
+    from adams_cmd_lsp.schema import Schema, build_command_tree
+
+    command_defs = {
+        "interface push_button modify": {
+            "args": {"commands": {"type": "string", "array": True}},
+        },
+        "vd tool check_exist": {"args": {}},
+        "vd analysis full_vehicle wthz": {"args": {}},
+        "vd plot analysis": {"args": {}},
+        "vd calculate full_vehicle wthz": {"args": {}},
+        "vd ui insert_column": {"args": {}},
+        "vd ui set_column": {"args": {}},
+    }
+    schema = Schema({
+        "commands": command_defs,
+        "command_tree": build_command_tree(command_defs.keys()),
+    })
+    text = r'''interface push_button modify push_button = .vd.full_vehicle.b_wthz commands = "!",  &
+"vd tool check_exist assembly='$o_vehicle' analysis='$'f_prefix'_crc' prefix=$f_prefix field=.vd.full_vehicle.f_prefix autoprefix=$t_prefix1",  &
+"vd analysis full_vehicle wthz vehicle=$o_vehicle prefix='$'f_prefix'_crc' lateral=$f_wthz_lateral step_size=$f_handling_step_size",  &
+"vd plot analysis analysis='$o_vehicle.$'f_prefix'_crc' plot_file=(EVAL(.vd.variable.full_vehicle.plot_file_wthz))",  &
+"vd calculate full_vehicle wthz vehicle=$o_vehicle analysis=$o_vehicle.$'f_prefix'_crc steering_ratio=$f_steering_ratio is_constant_radius=yes",  &
+"vd ui insert_column data_table=.vd.full_vehicle.tc_main.c_wthz.dt_wthz label=$f_prefix width=5",  &
+"vd ui set_column data_table=.vd.full_vehicle.tc_main.c_wthz.dt_wthz strings=(EVAL(calc_wthz.result))"
+'''
+    diags = lint_text(text, schema=schema, show_macro_hint=False)
+    e001 = [d for d in diags if d.code == "E001"]
+    assert e001 == [], [d.message for d in e001]
+    assert not any("check_existf_prefix" in d.message for d in diags)

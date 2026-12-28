@@ -364,81 +364,60 @@ def _consume_argument_value(text: str, start: int) -> int:
 
     Handles:
     - Quoted strings: "..."
+    - Concatenated quoted/unquoted fragments (e.g. ``'$'f_prefix'_crc'`` or
+      ``.MODEL."Part 1".cm``), where a closing quote does not end the value
     - Parenthesised expressions: (...) with nesting
-    - Bare words: sequences of non-whitespace chars (stops at whitespace)
+    - Bare words
+    - Backslash-escaped quotes inside quoted segments
+
+    A value ends only at whitespace outside quotes while no parenthesised
+    expression is open.  This keeps adjacent string/variable fragments in one
+    argument so they cannot leak into the command key.
 
     Returns the position immediately after the consumed value.
     """
     if start >= len(text):
         return start
 
-    ch = text[start]
-
-    # Quoted string (double-quoted)
-    # Handles backslash-escaped quotes (\") inside the string.
-    if ch == '"':
-        i = start + 1
-        while i < len(text):
-            c = text[i]
-            if c == '\\' and i + 1 < len(text) and text[i + 1] == '"':
-                i += 2  # skip escaped quote
-                continue
-            if c == '"':
-                break
-            i += 1
-        return i + 1 if i < len(text) else i
-
-    # Quoted string (single-quoted)
-    # Handles backslash-escaped quotes (\') inside the string.
-    if ch == "'":
-        i = start + 1
-        while i < len(text):
-            c = text[i]
-            if c == '\\' and i + 1 < len(text) and text[i + 1] == "'":
-                i += 2  # skip escaped quote
-                continue
-            if c == "'":
-                break
-            i += 1
-        return i + 1 if i < len(text) else i
-
-    # Parenthesised expression (with nesting, ignores quoted contents)
-    if ch == '(':
-        depth = 0
-        in_double = False
-        in_single = False
-        i = start
-        while i < len(text):
-            c = text[i]
-            if c == '"' and not in_single:
-                in_double = not in_double
-            elif c == "'" and not in_double:
-                in_single = not in_single
-            elif not in_double and not in_single:
-                if c == '(':
-                    depth += 1
-                elif c == ')':
-                    depth -= 1
-                    if depth == 0:
-                        return i + 1
-            i += 1
-        return i  # unclosed paren
-
-    # Bare word (may contain embedded quoted segments, e.g. .MODEL."Part 1")
     i = start
-    while i < len(text) and not text[i].isspace():
+    quote = None
+    paren_depth = 0
+    n = len(text)
+
+    while i < n:
         ch = text[i]
+
+        if quote is not None:
+            # Only the matching quote can close the current quoted segment.
+            if ch == '\\' and i + 1 < n and text[i + 1] == quote:
+                i += 2  # skip escaped quote
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+
         if ch in ('"', "'"):
-            # Consume through the matching closing quote so that spaces inside
-            # quoted segments (e.g. "Part 1") do not terminate the bare word.
             quote = ch
             i += 1
-            while i < len(text) and text[i] != quote:
-                i += 1
-            if i < len(text):
-                i += 1  # consume the closing quote
-        else:
+            continue
+
+        if ch == '(':
+            paren_depth += 1
             i += 1
+            continue
+
+        if ch == ')':
+            if paren_depth > 0:
+                paren_depth -= 1
+            i += 1
+            continue
+
+        if ch.isspace() and paren_depth == 0:
+            break
+
+        i += 1
+
     return i
 
 

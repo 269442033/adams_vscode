@@ -1,6 +1,9 @@
 const assert = require("assert");
 const vscode = require("vscode");
-const { cmd_completion_provider: make_provider } = require("../src/cmd_completion_provider.ts.js");
+const {
+    cmd_completion_provider: make_provider,
+    strip_argument_pairs,
+} = require("../src/cmd_completion_provider.ts.js");
 const { create_session } = require("../src/telemetry_session.ts.js");
 
 // The tests call provideCompletionItems synchronously with partial mock
@@ -1081,5 +1084,74 @@ suite("cmd_completion_provider — quoted command chunks", () => {
         const doc = makeDocument("", lines);
         const completions = provider.provideCompletionItems(doc, new vscode.Position(2, char), null, {});
         assert.deepEqual(completions, []);
+    });
+});
+
+
+// ---------------------------------------------------------------------------
+// Concatenated quoted/unquoted argument values
+// ---------------------------------------------------------------------------
+
+suite("cmd_completion_provider — concatenated quoted arguments", () => {
+    test("strip_argument_pairs keeps adjacent quoted fragments in one value", () => {
+        const cases = [
+            [
+                "vd tool check_exist analysis='$'f_prefix'_crc' prefix=$f_prefix",
+                "vd tool check_exist",
+            ],
+            [
+                "vd analysis full_vehicle wthz prefix='$'f_prefix'_crc' lateral=$f_wthz_lateral",
+                "vd analysis full_vehicle wthz",
+            ],
+            [
+                "vd plot analysis analysis='$o_vehicle.$'f_prefix'_crc' plot_file=(EVAL(.vd.variable.full_vehicle.plot_file_wthz))",
+                "vd plot analysis",
+            ],
+            [
+                "vd calculate full_vehicle wthz analysis=$o_vehicle.$'f_prefix'_crc steering_ratio=$f_steering_ratio",
+                "vd calculate full_vehicle wthz",
+            ],
+        ];
+        for (const [text, expected] of cases) {
+            assert.strictEqual(strip_argument_pairs(text), expected);
+        }
+    });
+
+    test("resolves command completions after a concatenated quoted argument", () => {
+        const provider = cmd_completion_provider(
+            new Map(),
+            { "vd tool check_exist": ["analysis", "prefix"] },
+        );
+        const line = "vd tool check_exist analysis='$'f_prefix'_crc' ";
+        const doc = makeDocument("", line);
+        const completions = provider.provideCompletionItems(
+            doc,
+            new vscode.Position(0, line.length),
+            null,
+            {},
+        );
+        const labels = completions.map((c) => c.label);
+        assert.ok(labels.includes("prefix="), `Expected prefix= in ${labels}`);
+        assert.ok(!labels.includes("analysis="), `analysis should already be used: ${labels}`);
+    });
+
+    test("resolves command completions in a quoted array element with concatenated quotes", () => {
+        const provider = cmd_completion_provider(
+            new Map(),
+            { "vd analysis full_vehicle wthz": ["prefix", "lateral"] },
+        );
+        const lines = [
+            'interface push_button modify commands = "!", &',
+            `    "vd analysis full_vehicle wthz prefix='$'f_prefix'_crc' ", &`,
+            '    "end"',
+        ];
+        const line = lines[1];
+        const opening_quote = line.indexOf('"');
+        const char = line.indexOf('"', opening_quote + 1);
+        const doc = makeDocument("", lines);
+        const completions = provider.provideCompletionItems(doc, new vscode.Position(1, char), null, {});
+        const labels = completions.map((c) => c.label);
+        assert.ok(labels.includes("lateral="), `Expected lateral= in ${labels}`);
+        assert.ok(!labels.includes("prefix="), `prefix should already be used: ${labels}`);
     });
 });

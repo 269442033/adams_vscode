@@ -456,30 +456,47 @@ function strip_argument_pairs(text) {
 function consume_argument_value(text, start) {
     if (start >= text.length) return start;
 
-    var ch = text[start];
-
-    if (ch === '"') {
-        let i = start + 1;
-        while (i < text.length && text[i] !== '"') i++;
-        return i < text.length ? i + 1 : i;
-    }
-
-    if (ch === "(") {
-        let depth = 0;
-        let i = start;
-        while (i < text.length) {
-            if (text[i] === "(") depth++;
-            else if (text[i] === ")") {
-                depth--;
-                if (depth === 0) return i + 1;
-            }
-            i++;
-        }
-        return i;
-    }
-
     let i = start;
-    while (i < text.length && !/\s/.test(text[i])) i++;
+    let quote = null;
+    let paren_depth = 0;
+
+    while (i < text.length) {
+        const ch = text[i];
+
+        if (quote !== null) {
+            // Only the matching quote can close the current quoted segment.
+            if (ch === "\\" && i + 1 < text.length && text[i + 1] === quote) {
+                i += 2;
+                continue;
+            }
+            if (ch === quote) quote = null;
+            i++;
+            continue;
+        }
+
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            i++;
+            continue;
+        }
+
+        if (ch === "(") {
+            paren_depth++;
+            i++;
+            continue;
+        }
+
+        if (ch === ")") {
+            if (paren_depth > 0) paren_depth--;
+            i++;
+            continue;
+        }
+
+        if (/\s/.test(ch) && paren_depth === 0) break;
+
+        i++;
+    }
+
     return i;
 }
 

@@ -1123,3 +1123,79 @@ def test_remap_nested_embedded_command_maps_child_tokens_recursively():
     assert (child.arguments[0].name_line, child.arguments[0].name_column) == (
         outer_line, outer_col + quote_col + 1 + len("vd ui warning_model_change ")
     )
+
+
+# ---------------------------------------------------------------------------
+# Concatenated quoted/unquoted argument fragments
+# ---------------------------------------------------------------------------
+
+def test_consume_concatenated_quoted_variable_argument_value():
+    """Closing a single quote must not end a value containing adjacent fragments."""
+    cases = [
+        ("'$'f_prefix'_crc' rest", "'$'f_prefix'_crc'"),
+        ("'$o_vehicle.$'f_prefix'_crc' rest", "'$o_vehicle.$'f_prefix'_crc'"),
+        ("$o_vehicle.$'f_prefix'_crc rest", "$o_vehicle.$'f_prefix'_crc"),
+    ]
+    for text, expected in cases:
+        end = _consume_argument_value(text, 0)
+        assert text[:end] == expected, f"Got: {text[:end]!r}"
+
+
+def test_extract_command_key_concatenated_quoted_variable_arg():
+    """Quoted variable fragments must stay in the argument, not leak into the key."""
+    cases = [
+        (
+            "vd tool check_exist analysis='$'f_prefix'_crc'",
+            "vd tool check_exist",
+        ),
+        (
+            "vd analysis full_vehicle wthz prefix='$'f_prefix'_crc'",
+            "vd analysis full_vehicle wthz",
+        ),
+        (
+            "vd plot analysis analysis='$o_vehicle.$'f_prefix'_crc'",
+            "vd plot analysis",
+        ),
+        (
+            "vd calculate full_vehicle wthz analysis=$o_vehicle.$'f_prefix'_crc",
+            "vd calculate full_vehicle wthz",
+        ),
+    ]
+    for text, expected in cases:
+        assert _extract_command_key(text) == expected, text
+
+
+def test_parse_interface_push_button_with_concatenated_quoted_variables():
+    """Full button script keeps six valid inner commands and complete arg values."""
+    from adams_cmd_lsp.schema import Schema
+    from adams_cmd_lsp.parser import iter_executable_embedded_statements
+
+    text = r'''interface push_button modify push_button = .vd.full_vehicle.b_wthz commands = "!",  &
+"vd tool check_exist assembly='$o_vehicle' analysis='$'f_prefix'_crc' prefix=$f_prefix field=.vd.full_vehicle.f_prefix autoprefix=$t_prefix1",  &
+"vd analysis full_vehicle wthz vehicle=$o_vehicle prefix='$'f_prefix'_crc' lateral=$f_wthz_lateral step_size=$f_handling_step_size",  &
+"vd plot analysis analysis='$o_vehicle.$'f_prefix'_crc' plot_file=(EVAL(.vd.variable.full_vehicle.plot_file_wthz)) plot_cmd=(EVAL('vd plot full_vehicle wthz steering_ratio=($f_steering_ratio)')) open_plot='$o_open_plot'",  &
+"vd calculate full_vehicle wthz vehicle=$o_vehicle analysis=$o_vehicle.$'f_prefix'_crc steering_ratio=$f_steering_ratio is_constant_radius=yes",  &
+"vd ui insert_column data_table=.vd.full_vehicle.tc_main.c_wthz.dt_wthz label=$f_prefix width=5",  &
+"vd ui set_column data_table=.vd.full_vehicle.tc_main.c_wthz.dt_wthz strings=(EVAL(calc_wthz.result))"
+'''
+    statements = parse(text)
+    assert len(statements) == 1
+    outer = statements[0]
+    assert outer.command_key == "interface push_button modify"
+    embedded = outer.embedded_commands
+    assert len(embedded) == 7
+    assert embedded[0].is_placeholder is True
+    assert [e.statements[0].command_key for e in embedded[1:]] == [
+        "vd tool check_exist",
+        "vd analysis full_vehicle wthz",
+        "vd plot analysis",
+        "vd calculate full_vehicle wthz",
+        "vd ui insert_column",
+        "vd ui set_column",
+    ]
+    assert embedded[1].statements[0].arguments[1].value == "'$'f_prefix'_crc'"
+    assert embedded[2].statements[0].arguments[1].value == "'$'f_prefix'_crc'"
+    assert embedded[3].statements[0].arguments[0].value == "'$o_vehicle.$'f_prefix'_crc'"
+    assert embedded[4].statements[0].arguments[1].value == "$o_vehicle.$'f_prefix'_crc"
+    schema = Schema.load()
+    assert len(iter_executable_embedded_statements(statements, schema)) == 6
